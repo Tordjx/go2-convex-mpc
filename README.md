@@ -110,6 +110,79 @@ python -m examples.ex03_trot_sideway
 python -m examples.ex04_trot_rotation
 ```
 
+### Interactive Teleoperation
+Drive the robot yourself in a live MuJoCo viewer (no pre-scripted command schedule, no replay):
+```bash
+python -m examples.ex05_teleop                          # keyboard
+python -m examples.ex05_teleop --input joystick         # gamepad (evdev, Linux)
+python -m examples.ex05_teleop --list-joysticks         # show connected devices
+python -m examples.ex05_teleop --gait-hz 2.5 --gait-duty 0.65 --realtime 0.5 --plot
+```
+
+Options:
+
+| Flag | Meaning |
+| --- | --- |
+| `--input {keyboard,joystick,auto}` | which device drives the commands (`auto` tries the joystick, falls back to keyboard) |
+| `--joystick-path` / `--joystick-name` | which evdev device to open (path wins; by default the first gamepad found) |
+| `--list-joysticks`, `--joystick-monitor` | inspect devices / check the axis mapping live |
+| `--axis-forward`, `--axis-lateral`, `--axis-yaw`, `--axis-heave`, `--axis-roll`, `--axis-pitch`, `--axis-height` | override the detected axis, e.g. `-ABS_Z` |
+| `--gait-hz`, `--gait-duty` | gait scheduler settings; these also set the MPC horizon/rate |
+| `--realtime` | target real-time factor (`0.5` = half speed) |
+| `--plot` | plot GRF / torque / state and solve-time logs after the viewer closes |
+
+#### Keyboard
+With the viewer window focused:
+
+| Key | Action |
+| --- | --- |
+| `W` / `S` | forward / backward velocity (±0.1 m/s per press, limit ±0.8) |
+| `A` / `D` | left / right velocity (±0.1 m/s per press, limit ±0.4) |
+| `Q` / `E` | yaw rate left / right (±0.4 rad/s per press, limit ±3.0) |
+| `T` / `G` | vertical velocity up / down (±0.05 m/s per press, limit ±0.15) |
+| `J` / `L` | roll rate left / right (±0.2 rad/s per press, limit ±1.0) |
+| `I` / `K` | pitch rate nose up / down (±0.2 rad/s per press, limit ±1.0) |
+| `R` / `F` | body height up / down (±0.01 m, range 0.20–0.34) |
+| `H` | zero the roll/pitch rates and level the body out |
+| `Space` | zero every rate command and level out (trot in place) |
+| `P` | pause / resume physics |
+| `Backspace` | reset the robot to its initial pose |
+| `Esc` | quit |
+
+#### Joystick
+Requires `python-evdev` (`pip install evdev`) and read access to `/dev/input/event*` (typically the `input` group).
+
+| Control | Action |
+| --- | --- |
+| Left stick Y / X | forward-backward / lateral velocity (full deflection = command limit) |
+| Right stick X / Y | yaw rate / vertical velocity |
+| D-pad X / Y | roll rate / pitch rate |
+| Analog triggers (pads that have them) | absolute body height around 0.27 m |
+| `BTN_SOUTH` (A) | reset the robot to its initial pose |
+| `BTN_NORTH` (Y) | pause / resume physics |
+| `BTN_EAST` (B) | zero every rate command and level out |
+
+Axis ranges and axis roles are read from the device (`EVIOCGABS`) rather than assumed, because pads disagree on both. An XInput pad reports the right stick on `ABS_RX`/`ABS_RY` with analog triggers on `ABS_Z`/`ABS_RZ`; a DirectInput pad such as the Logitech Cordless RumblePad 2 reports the right stick on `ABS_Z`/`ABS_RZ` and has no analog triggers, and raw ranges run anywhere from `0..255` to `-32768..32767`. The per-axis hardware deadzone (`flat`) is honoured too.
+
+Check what was detected, and drive the mapping without launching the sim:
+```bash
+python -m examples.ex05_teleop --list-joysticks    # devices, axis ranges, detected roles
+python -m examples.ex05_teleop --joystick-monitor  # live commands as you move the sticks
+```
+Force a specific axis if the guess is wrong (a leading `-` inverts):
+```bash
+python -m examples.ex05_teleop --input joystick --axis-yaw -ABS_RZ --axis-height -ABS_HAT0Y
+```
+
+#### Attitude and vertical commands
+Roll and pitch are commanded as **rates**, which `ComTraj.generate_traj` integrates into an attitude setpoint bounded by `ROLL_PITCH_REF_LIM` (0.30 rad). Releasing the stick therefore *holds* the current tilt; `H` / `Space` / `BTN_EAST` levels the body again. The bound exists because the centroidal dynamics are linearized about a level body and the Raibert foot planner assumes one — larger tilts leave the regime the model is valid in.
+
+Vertical velocity integrates the body-height setpoint and is also passed to the MPC as a velocity feedforward, so the position and velocity references stay consistent. On a pad with analog triggers the absolute-height axis still works; it defers to the stick whenever a vertical velocity is commanded.
+
+If attitude commands feel sluggish, the reason is in the cost matrix rather than the interface: `COST_MATRIX_Q` weights roll 10 / pitch 20 but all three angular rates only 1 ([centroidal_mpc.py:12](src/convex_mpc/centroidal_mpc.py#L12)). Raise the `ωx`/`ωy` entries to track commanded attitude rates more aggressively.
+
+Whichever device is used, the input drives a setpoint that is slew limited before reaching the reference generator, so the MPC never sees a step command. If the machine cannot sustain real time, the sim runs as fast as it can instead of trying to catch up — use `--realtime` to deliberately slow it down.
+
 ### Plots
 After running each example script, summary plots will be generated
 

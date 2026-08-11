@@ -108,14 +108,35 @@ class ConfigurationState:
 
 class PinGo2Model:
 
-    def __init__(self):
+    def __init__(self, urdf_path=None, package_dirs=None, armature=0.0):
+        """
+        urdf_path lets a caller load the same model its plant is using. The
+        bundled description is ~15.0 kg, matching the MJCF the MuJoCo demos
+        simulate; unitree_description (what unitree_simulation integrates) is
+        ~16.1 kg. The MPC reads its mass and inertia straight off this model, so
+        loading the wrong one makes it plan forces for a robot that is not there.
+        """
+        urdf_path = Path(urdf_path) if urdf_path is not None else URDF_PATH
+        if package_dirs is None:
+            package_dirs = PACKAGE_DIRS if urdf_path == URDF_PATH else urdf_path.parent
 
         # Build robot (free-flyer)
         robot = RobotWrapper.BuildFromURDF(
-            str(URDF_PATH),
-            package_dirs=[str(PACKAGE_DIRS)],
+            str(urdf_path),
+            package_dirs=[str(package_dirs)],
             root_joint=pin.JointModelFreeFlyer()
         )
+        self.urdf_path = urdf_path
+
+        # Reflected rotor inertia. Both plants model it (MJCF armature="0.01",
+        # and pybullet once it is folded into the link inertias) but URDF has no
+        # way to express it, so without this the controller's mass matrix is far
+        # too light: 0.01 kg m^2 against calf link inertias of 1e-4..9e-4. The
+        # swing feedforward Lambda @ (acc_des - Jdot_dq) is then badly
+        # under-commanded and the leg lags its trajectory.
+        self.armature = float(armature)
+        if self.armature > 0.0:
+            robot.model.armature[6:] = self.armature      # skip the free-flyer
 
         # Core models
         self.model = robot.model

@@ -5,12 +5,55 @@ from numpy import cos, sin
 from scipy.signal import cont2discrete
 from scipy.linalg import expm
 
+# Roll/pitch reference limits. The centroidal model is linearized about a level
+# body (and the swing/foot planner assumes it too), so the attitude setpoint the
+# rate commands integrate into is kept small.
+ROLL_PITCH_REF_LIM = 0.30       # rad
+MAX_CMD_DT = 0.5                # s, larger gaps (or a sim reset) are not integrated
+
+# Combined horizontal motion demand the reference will accept. The three
+# horizontal commands are not independent: a translation and a yaw rate that are
+# each survivable on their own tear the robot over when asked for together (it
+# banks out of the turn, and the velocity reference is rotated into the world at
+# one yaw while the yaw reference ramps), so what has to be bounded is their
+# sum. The units are mixed deliberately -- 1 rad/s of yaw is charged the same as
+# 1 m/s of travel, which is what the survivable envelope actually looks like --
+# and the triple is scaled as a whole, so the commanded direction is kept and
+# only its magnitude gives way.
+MOTION_DEMAND_LIM = 3.0
+
+
+def limit_motion_demand(x_vel, y_vel, yaw_rate, limit=MOTION_DEMAND_LIM):
+    """Scale (vx, vy, yaw_rate) down together until their sum fits under limit.
+
+    Idempotent, so it costs nothing to apply on both sides of the MPC process
+    boundary. limit <= 0 disables it.
+    """
+    demand = abs(x_vel) + abs(y_vel) + abs(yaw_rate)
+    if limit <= 0.0 or demand <= limit:
+        return x_vel, y_vel, yaw_rate
+    scale = limit / demand
+    return x_vel * scale, y_vel * scale, yaw_rate * scale
+
+
 class ComTraj:
 
-    def __init__(self, go2: PinGo2Model):
+    def __init__(self, go2: PinGo2Model, motion_demand_lim: float = MOTION_DEMAND_LIM):
         self.dummy_go2 = PinGo2Model()
         x_vec = go2.compute_com_x_vec().reshape(-1)
         self.pos_des_world = x_vec[0:3]
+        self.motion_demand_lim = motion_demand_lim
+
+        # Roll/pitch setpoints integrated from the commanded body rates
+        self.roll_des_world = 0.0
+        self.pitch_des_world = 0.0
+        self._last_cmd_time = None
+
+    def reset_attitude_setpoint(self):
+        """Bring the integrated roll/pitch setpoint back to a level body."""
+        self.roll_des_world = 0.0
+        self.pitch_des_world = 0.0
+        self._last_cmd_time = None      # do not integrate across the discontinuity
 
     def compute_x_ref_vec(self):
         refs = [
@@ -32,8 +75,18 @@ class ComTraj:
                         y_vel_des_body: float,
                         z_pos_des_body: float,
                         yaw_rate_des_body: float,
-                        time_step: float):
-        
+                        time_step: float,
+                        roll_rate_des_body: float = 0.0,
+                        pitch_rate_des_body: float = 0.0,
+                        z_vel_des_body: float = 0.0):
+
+        # Bound the horizontal command triple before anything reads it, so the
+        # state reference, the Raibert placement (through x_vel_des_world) and
+        # the gait clock all act on the same limited command.
+        x_vel_des_body, y_vel_des_body, yaw_rate_des_body = limit_motion_demand(
+            x_vel_des_body, y_vel_des_body, yaw_rate_des_body, self.motion_demand_lim)
+        self.cmd_applied = (x_vel_des_body, y_vel_des_body, yaw_rate_des_body)
+
         self.initial_x_vec= go2.compute_com_x_vec()
         initial_pos = self.initial_x_vec[0:3]
         self.m = go2.data.Ig.mass
@@ -61,6 +114,23 @@ class ComTraj:
 
         go2.x_pos_des_world = self.pos_des_world[0]
         go2.y_pos_des_world = self.pos_des_world[1]
+
+        # Integrate the commanded roll/pitch rates into an attitude setpoint.
+        # Zero rate holds the current tilt; the setpoint is bounded so the
+        # linearized dynamics stay valid.
+        dt_cmd = 0.0
+        if self._last_cmd_time is not None:
+            dt_cmd = time_now - self._last_cmd_time
+            if dt_cmd < 0.0 or dt_cmd > MAX_CMD_DT:     # sim reset or long stall
+                dt_cmd = 0.0
+        self._last_cmd_time = time_now
+
+        self.roll_des_world = float(np.clip(
+            self.roll_des_world + roll_rate_des_body * dt_cmd,
+            -ROLL_PITCH_REF_LIM, ROLL_PITCH_REF_LIM))
+        self.pitch_des_world = float(np.clip(
+            self.pitch_des_world + pitch_rate_des_body * dt_cmd,
+            -ROLL_PITCH_REF_LIM, ROLL_PITCH_REF_LIM))
         
         # 3) Time horizon
         self.N = int(time_horizon / time_step)
@@ -69,10 +139,19 @@ class ComTraj:
         self.time = t_vec
 
         # Rotation
+        # R_z leaves the vertical component untouched, so the commanded vertical
+        # velocity passes straight through to the world frame
         R_z = go2.R_z
-        vel_desired_world = R_z @ np.array([x_vel_des_body, y_vel_des_body, 0.0])
+        vel_desired_world = R_z @ np.array([x_vel_des_body, y_vel_des_body, z_vel_des_body])
         go2.x_vel_des_world = vel_desired_world[0]
         go2.y_vel_des_world = vel_desired_world[1]
+
+        # Body angular rate command -> world angular velocity.
+        # With theta_dot = R_z^T * omega_world (see _continuousDynamics), this makes
+        # the Euler-angle reference below ramp at exactly the commanded body rates.
+        omega_desired_world = R_z @ np.array([roll_rate_des_body,
+                                              pitch_rate_des_body,
+                                              yaw_rate_des_body])
 
         self.time = t_vec
         # 5) Allocate trajectory arrays (3 x N)
@@ -92,15 +171,20 @@ class ComTraj:
         self.vel_traj_world[:, :] = vel_desired_world.reshape(3, 1)
 
         # RPY in world:
-        # Keep roll, pitch constant; integrate yaw with desired yaw rate
-        self.rpy_traj_world[0, :] = 0.0
-        self.rpy_traj_world[1, :] = 0.0
+        # Roll and pitch ramp from their integrated setpoints at the commanded
+        # rates (bounded), yaw integrates from the current yaw
+        self.rpy_traj_world[0, :] = np.clip(
+            self.roll_des_world + roll_rate_des_body * t_vec,
+            -ROLL_PITCH_REF_LIM, ROLL_PITCH_REF_LIM)
+        self.rpy_traj_world[1, :] = np.clip(
+            self.pitch_des_world + pitch_rate_des_body * t_vec,
+            -ROLL_PITCH_REF_LIM, ROLL_PITCH_REF_LIM)
         self.rpy_traj_world[2, :] = yaw + yaw_rate_des_body * t_vec
 
-        # RPY rates in BODY frame: only yaw rate non-zero
-        self.omega_traj_world[0, :] = 0.0
-        self.omega_traj_world[1, :] = 0.0
-        self.omega_traj_world[2, :] = yaw_rate_des_body
+        # Angular velocity reference in the WORLD frame
+        self.omega_traj_world[0, :] = omega_desired_world[0]
+        self.omega_traj_world[1, :] = omega_desired_world[1]
+        self.omega_traj_world[2, :] = omega_desired_world[2]
         go2.yaw_rate_des_world = yaw_rate_des_body
 
         self.contact_table = gait.compute_contact_table(time_now, time_step, N)

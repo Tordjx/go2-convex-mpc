@@ -37,8 +37,13 @@ class LegOutput:
 
 class LegController():
         
-    def __init__(self):
-            self.last_mask = np.array([2, 2, 2, 2])
+    def __init__(self, kp_swing=None, kd_swing=None):
+        # Cartesian impedance on the swing foot. Raise these when the foot lands
+        # behind its planned touchdown: a late foot shifts the support polygon
+        # away from the CoM, which is what puts the ZMP outside it.
+        self.KP_SWING = KP_SWING if kp_swing is None else np.diag(np.full(3, kp_swing))
+        self.KD_SWING = KD_SWING if kd_swing is None else np.diag(np.full(3, kd_swing))
+        self.last_mask = np.array([2, 2, 2, 2])
 
     def compute_leg_torque(
         self,
@@ -78,6 +83,17 @@ class LegController():
 
             time_since_takeoff = current_time - takeoff_time
             foot_pos_des, foot_vel_des, foot_acl_des = traj(time_since_takeoff)
+
+            # The swing is planned in world frame from the hip position at
+            # takeoff, but the body keeps moving, so what the leg can reach
+            # changes underneath it. Clamp against the hip as it is now --
+            # commanding a foot position outside the workspace just drives the
+            # leg into its stop and lets tracking error run away all swing.
+            base_pos = go2.current_config.base_pos
+            hip_world = (np.array([base_pos[0], base_pos[1], 0.0])
+                         + go2.R_z @ go2.get_hip_offset(leg))
+            foot_pos_des = gait.clamp_to_workspace(
+                np.asarray(foot_pos_des).reshape(3), hip_world, base_pos[2])
             foot_pos_now, foot_vel_now = go2.get_single_foot_state_in_world(leg)
 
             pos_error = foot_pos_des - foot_pos_now
@@ -92,7 +108,7 @@ class LegController():
             f_ff = Lambda @ (foot_acl_des - Jdot_dq)
 
             # PD + feedforward in Cartesian space
-            force = KP_SWING @ pos_error + KD_SWING @ vel_error + f_ff  # (3x1)
+            force = self.KP_SWING @ pos_error + self.KD_SWING @ vel_error + f_ff  # (3x1)
 
             # Map to joint torques + add (C*dq + g) leg segment
             tau_cmd = J_foot_world.T @ force + (C @ go2.current_config.get_dq() + g)[joint_slice]

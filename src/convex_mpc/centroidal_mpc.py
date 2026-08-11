@@ -12,35 +12,79 @@ import time
 COST_MATRIX_Q = np.diag([1, 1, 50,  10, 20, 1,  2, 2, 1,  1, 1, 1])     # State cost weight matrix
 COST_MATRIX_R = np.diag([1e-5] * 12)                                    # Input cost weight matrix
 
+# Friction coefficient the QP is allowed to lean on. This must not exceed what
+# the ground can actually deliver: planning tangential force beyond the real
+# cone makes the feet slip exactly when the plan needs them most, i.e. under
+# linear acceleration. MuJoCo's foot geom is 0.8; unitree_simulation gets 0.5
+# from pybullet's stock plane (1.0) times the URDF foot default (0.5).
 MU = 0.8    # Friction coefficient
 NX = 12     # State size (6-DOF 12 states)
 NU = 12     # Input size (4 x 3D force)
 
-# Solver Option
-OPTS = {
-    'warm_start_primal': True,
-    'warm_start_dual': True,
-
+# Solver Options, per backend. Both are ADMM/proximal first-order methods on the
+# same QP; ProxQP tends to be steadier on the ill-conditioned states this MPC
+# hits when the robot is off its reference, where OSQP degrades to
+# 'solved inaccurate' or gives up at max_iter.
+SOLVER_OPTIONS = {
     "osqp": {
-        "eps_abs": 1e-4,
-        "eps_rel": 1e-4,
-        "max_iter": 1000,
-        "polish": False,
-        "verbose": False,
-        'adaptive_rho': True,
-        "check_termination": 10,
-        'adaptive_rho_interval': 25,
-        "scaling": 5,
-        "scaled_termination": True
-    }
+        "warm_start_primal": True,
+        "warm_start_dual": True,
+        # CasADi raises on anything the backend does not flag as a clean success,
+        # and for OSQP that includes OSQP_SOLVED_INACCURATE -- a converged
+        # solution that merely missed the tightened tolerance. Throwing it away
+        # is far worse for an MPC than using it. solve_QP checks the status
+        # itself and still rejects genuine failures.
+        "error_on_fail": False,
+        "osqp": {
+            "eps_abs": 1e-4,
+            "eps_rel": 1e-4,
+            "max_iter": 1000,
+            "polish": False,
+            "verbose": False,
+            "adaptive_rho": True,
+            "check_termination": 10,
+            "adaptive_rho_interval": 25,
+            "scaling": 5,
+            "scaled_termination": True,
+        },
+    },
+    "proxqp": {
+        "warm_start_primal": True,
+        "warm_start_dual": True,
+        "error_on_fail": False,
+        "proxqp": {
+            "eps_abs": 1e-4,
+            "eps_rel": 1e-4,
+            "max_iter": 1000,
+            "backend": "sparse",    # the QP is ~3 % dense, see the [QP Init] banner
+            "verbose": False,
+        },
+    },
 }
 
-SOLVER_NAME: str = "osqp"
+# Outcomes whose primal solution is worth applying, per backend. OSQP's
+# 'solved inaccurate' converged to a looser tolerance than asked, which is still
+# usable; ProxQP's CLOSEST_PRIMAL_FEASIBLE is its equivalent.
+ACCEPTED_STATUS = {
+    "osqp": ("solved", "solved inaccurate"),
+    "proxqp": ("PROXQP_SOLVED", "PROXQP_SOLVED_CLOSEST_PRIMAL_FEASIBLE"),
+}
+
+SOLVER_NAME: str = "proxqp"
 
 class CentroidalMPC:
-    def __init__(self, go2:PinGo2Model, traj: ComTraj):
-        self.Q = COST_MATRIX_Q 
-        self.R = COST_MATRIX_R 
+    def __init__(self, go2:PinGo2Model, traj: ComTraj, mu: float = MU,
+                 Q=None, R=None, fz_min: float = 10.0, fz_max: float = np.inf,
+                 solver: str = SOLVER_NAME):
+        if solver not in SOLVER_OPTIONS:
+            raise ValueError(f"unknown solver {solver!r}, expected one of "
+                             f"{sorted(SOLVER_OPTIONS)}")
+        self.solver_name = solver
+        self.mu = mu
+        self.fz_min = fz_min
+        self.fz_max = fz_max
+        self.Q = COST_MATRIX_Q if Q is None else np.diag(np.asarray(Q, dtype=float))
+        self.R = COST_MATRIX_R if R is None else np.diag(np.asarray(R, dtype=float))
         self.nvars = traj.N * NX + traj.N * NU    # Total number of decision variables                          
         self.solve_time: float = 0 
         self.N = traj.N
@@ -104,13 +148,20 @@ class CentroidalMPC:
         self.update_time = t_compute * 1e3
         self.solve_time = t_solve * 1e3
 
-        # 6) Save the solution for warm start next time
+        # 6) Check the solver actually produced something usable. This has to
+        # come before the warm start is saved: seeding the next solve from the
+        # iterate of a genuinely failed one makes the failure self-sustaining.
+        stats = self.solver.stats()
+        self.status = stats.get("return_status")
+        if self.status not in ACCEPTED_STATUS[self.solver_name]:
+            raise RuntimeError(
+                f"QP not solved: {self.solver_name} returned {self.status!r}")
+
+        # 7) Save the solution for warm start next time
         self.x_prev = sol["x"]              # Warm start primal
         self.lam_x_prev = sol["lam_x"]      # Warm start dual (bounds)
         self.lam_a_prev = sol["lam_a"]      # Warm start dual (constraints)
 
-        # 7) Print Summary
-        stats = self.solver.stats()
         if verbose:
             stats = self.solver.stats()
             print(f"[QP SOLVER] update matrix takes {t_compute*1e3:.3f} ms")
@@ -124,7 +175,7 @@ class CentroidalMPC:
         This method returns box constriant bounds
         """
 
-        fz_min = 10     # Prevent slipping
+        fz_min = self.fz_min    # Prevent slipping
         N = traj.N      
         nvars = self.nvars
         start_u = N*12
@@ -168,6 +219,10 @@ class CentroidalMPC:
 
         # keep the tighter lower bound if any
         lbx_np[stance_idx, 0] = np.maximum(lbx_np[stance_idx, 0], fz_min)
+        # An upper bound keeps the QP from planning vertical (and, through the
+        # friction cone, tangential) force the actuators cannot actually deliver.
+        if np.isfinite(self.fz_max):
+            ubx_np[stance_idx, 0] = np.minimum(ubx_np[stance_idx, 0], self.fz_max)
 
         # 6) Convert to CasADi
         lbx = ca.DM(lbx_np)
@@ -210,7 +265,8 @@ class CentroidalMPC:
 
         # 3) Create Solver
         qp = {'h': self.H_sp, 'a': self.A_sp}
-        self.solver = ca.conic('S', SOLVER_NAME, qp, OPTS)
+        self.solver = ca.conic('S', self.solver_name, qp,
+                               SOLVER_OPTIONS[self.solver_name])
 
         # 4) Print Summary
         nH_rows, nH_cols = self.H_const.size()
@@ -337,22 +393,22 @@ class CentroidalMPC:
                 # Pyramid Face 1: fx - mu*fz
                 rows.extend([r0, r0])
                 cols.extend([uk0+fx, uk0+fz])
-                vals.extend([1.0, -MU])
+                vals.extend([1.0, -self.mu])
                 r0+=1
                 # Pyramid Face 2: -fx - mu*fz
                 rows.extend([r0, r0])
                 cols.extend([uk0+fx, uk0+fz])
-                vals.extend([-1.0, -MU])
+                vals.extend([-1.0, -self.mu])
                 r0+=1
                 # Pyramid Face 3: fy - mu*fz
                 rows.extend([r0, r0])
                 cols.extend([uk0+fy, uk0+fz])
-                vals.extend([1.0, -MU])
+                vals.extend([1.0, -self.mu])
                 r0+=1
                 # Pyramid Face 4: -fy - mu*fz
                 rows.extend([r0, r0])
                 cols.extend([uk0+fy, uk0+fz])
-                vals.extend([-1.0, -MU])
+                vals.extend([-1.0, -self.mu])
                 r0+=1
 
         A_sp = sp.csc_matrix((vals, (rows, cols)), shape=(r0, self.nvars))

@@ -14,6 +14,7 @@
     <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
       markrgb="0.8 0.8 0.8" width="300" height="300"/>
     <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+    <material name="slope" rgba="0.25 0.55 0.85 1" specular="1" shininess="0.9" reflectance="0.5"/>
   </asset>
 
   <worldbody>
@@ -23,11 +24,12 @@
     <geom pos="1.2 0 0.04" type="box"  size="0.1 2 0.04" quat="1.0 0 0 0"/>
     <geom pos="1.6 0 0.04" type="box"  size="0.1 2 0.04" quat="1.0 0 0 0"/>
 
-    <geom pos="2.3 0 0.02" type="box"  size="0.2 2 0.15" quat="1.0 0 0 0"/>
-    <geom pos="2.6 0 0.02" type="box"  size="0.22 2 0.3" quat="1.0 0 0 0"/>
-    <geom pos="2.8 0 0.02" type="box"  size="0.23 2 0.45" quat="1.0 0 0 0"/>
-    <geom pos="3 0 0.02" type="box"  size="0.24 2 0.6" quat="1.0 0 0 0"/>
-    <geom pos="3.2 0 0.02" type="box"  size="0.25 2 0.75" quat="1.0 0 0 0"/>
-    <geom pos="3.4 0 0.02" type="box"  size="0.26 2 0.9" quat="1.0 0 0 0"/>
+    <!-- 10 deg slope: the top face meets the floor flush at x = 2.1 and climbs
+         0.52 m over 2.95 m, ending on a flat landing. The near end is buried
+         under the ground plane so there is no lip to trip on. -->
+    <geom name="slope" pos="3.5859 0 0.2112" type="box" size="1.5 2 0.05"
+      quat="0.9961947 0 -0.0871557 0" material="slope"/>
+    <geom name="slope_landing" pos="5.8272 0 0.4709" type="box" size="0.7728 2 0.05"
+      quat="1.0 0 0 0" material="slope"/>
   </worldbody>
 </mujoco>

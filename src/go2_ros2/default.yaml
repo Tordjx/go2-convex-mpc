@@ -1,0 +1,204 @@
+# Defaults for the Go2 ROS 2 controller (python -m go2_ros2).
+#
+# This file is also the schema: `--set a.b=c` and any --config file are checked
+# against these keys, so a typo is an error rather than a silently ignored
+# setting. Values here are what has actually been made to work in simulation --
+# where a number is load-bearing the comment says why.
+
+robot:
+  # 'sim'     unitree_description, what unitree_simulation integrates (16.1 kg)
+  # 'bundled' models/URDF in this repo, matches the MJCF the MuJoCo demos use
+  # <path>    any URDF
+  urdf: sim
+  # Reflected rotor inertia, absent from URDF but modelled by both plants
+  # (MJCF armature="0.01"). Without it the swing feedforward under-commands by
+  # ~2.7x and the foot lands behind its touchdown target.
+  armature: 0.01
+  # Standing pose the start routine drives to, URDF order (hip, thigh, calf).
+  # Rear legs sit slightly further under the body, as the robot settles itself.
+  q_base: [0.0, 0.96, -1.8385,
+           0.0, 0.96, -1.8385,
+           0.0, 1.007, -1.8385,
+           0.0, 1.007, -1.8385]
+  # Datasheet limits per leg (hip, thigh, calf), scaled by safety_factor
+  torque_limits: [23.7, 23.7, 45.43]
+  safety_factor: 0.9
+
+gait:
+  # 4 Hz / duty 0.5 tuned against unitree_simulation at 0.8 m/s. At duty 0.5 the
+  # two diagonal pairs hand off exactly, with neither a double-support overlap
+  # nor a flight phase.
+  frequency_hz: 4.0
+  duty: 0.55                # slight double-support overlap (0.5 = exact handoff)
+  swing_height: 0.08        # apex demand. 0.15 needed more thigh torque than the
+                            # 21.3 Nm clip delivers, so z tracking topped out
+                            # ~60 mm short and xy lagged with it. Apex accel goes
+                            # as swing_height/t_swing^2, so at max_hz this number
+                            # is what decides whether the swing is trackable.
+  foot_reach: 0.34          # usable hip-to-foot distance; touchdowns and the
+                            # clamped inside this, see clamp_to_workspace
+  # Fraction of the swing the reference clock leads the gait clock by -- a time
+  # shift, not a compression, so path accelerations are unchanged. Measured in
+  # sim: the foot tracks its reference ~18 ms late and lands ~35 mm behind the
+  # planned support point, but leads up to 0.15 did NOT reduce the touchdown
+  # miss there (the lag is not a pure transport delay), so this stays 0 and
+  # step_lead absorbs the bias instead. Kept as a knob for the real robot,
+  # whose actuation delay is different.
+  touchdown_early: 0.0
+  # Scales how far AHEAD of the hip the foot plants, per unit commanded
+  # velocity. >1 steps further forward.
+  # Raibert's neutral touchdown is v*t_stance/2, and this term places it at
+  # step_lead*(t_swing + 0.5*t_stance)/2. Those agree at duty 0.5 only when
+  # step_lead = t_stance/(t_swing + 0.5*t_stance) = 0.667. Above that the foot
+  # lands past neutral on every step.
+  step_lead: 1.5
+  # Lateral splay, m: each foot plants this far OUTBOARD of its own hip, so the
+  # track widens by twice this (nominal is 0.191 m hip to hip). Widening buys
+  # roll authority -- the roll moment a stance pair can make is the vertical
+  # force difference times the half-track -- and costs reach budget (the splay
+  # comes out of the same foot_reach the Raibert terms spend) plus hip
+  # abduction torque held all through stance. 0 plants straight under the hip.
+  stance_widen: 0.0
+  # Speed-scheduled frequency: f = speed/stride, so the step length stays at
+  # `stride` instead of shrinking as the robot slows. enabled: false holds
+  # frequency_hz fixed. Below `stand_below` of motion demand the gait freezes
+  # with all four feet down and the robot balances instead of trotting in place.
+  schedule:
+    enabled: true
+    # 0.2 put 0.8 m/s at 4 Hz where the 112 ms swing is untrackable (feet land
+    # late, support collapses, the robot sinks and rolls). 0.25 runs the same
+    # speed at 3.2 Hz and the robot survives the whole run.
+    stride: 0.20
+    # A leg reaches less far sideways than fore-aft, so lateral steps are
+    # shorter -- which means a *higher* frequency for the same speed. With
+    # one shared stride the whole lateral range (Y_VEL_LIM 0.4) collapsed
+    # onto min_hz and the frequency never moved.
+    stride_lateral: 0.10
+    # 2.0 Hz trot rocks itself over in roll: the diagonal-support phases get
+    # long enough to pump the lateral oscillation (seen at 0.5 m/s once stride
+    # 0.25 mapped that speed to 2 Hz). 2.5 keeps the cadence that is stable.
+    min_hz: 3.0
+    max_hz: 4.0
+    slew_hz_per_s: 4.0      # rate limit, keeps the swing clock continuous
+    stand_below: 0.05       # motion demand, m/s
+    yaw_radius: 0.245        # mean foot radius from the base; |yaw_rate| * this
+                            # is the ground speed a turn adds
+  raibert:
+    # Velocity-error gains (x T). These pull the foot BACKWARD when the robot is
+    # slower than commanded -- that is how a Raibert step accelerates, and they
+    # are also what regulates speed. At 0.4/0.2 a 0.8 m/s command ran away to
+    # 1.2 m/s and the robot fell within 2.5 s.
+    k_vel_x: 1.8
+    k_vel_y: 1.2
+    k_pos_x: 0.1
+    k_pos_y: 0.1
+
+control:
+  rate_hz: 250              # leg controller, decimated from the 500 Hz stream
+  idle_rate_hz: 50          # before handover nothing is tracking a trajectory
+  joint_kd: 2.0             # motor-level damping added to computed torques
+  joint_filter_hz: 200      # interface low pass on measured joint state
+  hold_kp: 100              # position hold used below stage 3
+  hold_kd: 1.0
+  # Cartesian swing impedance. 400/75 left the swing overdamped and slow: the
+  # error decay time constant was on the order of the whole swing, and feet
+  # landed ~60 mm behind their touchdown targets at 0.5 m/s. 700/65 (critical
+  # damping for the ~1.5 kg foot-effective mass) halves that; 1000 bought
+  # nothing more. null keeps the leg controller's own default (400 / 75).
+  swing_kp: 700
+  swing_kd: 65
+
+mpc:
+  horizon_knots: 16         # horizon = knots * dt = exactly one gait cycle
+  solver: proxqp            # proxqp | osqp
+  # Friction cone the QP may plan against. Must not exceed what the ground
+  # delivers: MuJoCo's foot geom is 0.8, pybullet's stock plane gives 0.5 unless
+  # bullet_wrapper sets it.
+  mu: 0.8
+  fz_min: 10.0              # per stance foot
+  # Combined horizontal command the reference generator accepts:
+  # |x_vel| + |y_vel| + |yaw_rate| (m/s and rad/s charged alike), scaled down as
+  # a triple when it is exceeded. Translation and yaw are each survivable well
+  # past this alone, but together they bank the robot out of the turn and it
+  # falls; bounding the sum is what keeps the coupled command inside the
+  # envelope. 0 disables the limit. Also feeds the gait schedule, so the cadence
+  # matches the command actually tracked.
+  motion_demand_lim: 2.5
+  fz_max: null              # null = unbounded; bounds force the QP cannot deliver
+  # 'dt'   re-solve once per mpc_dt of gait time, so each first-knot force is
+  #        applied over the interval it was discretised for (what ex05 does)
+  # 'free' solve as fast as the QP allows
+  pace: dt
+  nice: 10                  # the QP must never preempt the 500 Hz command loop
+  cpu: -1                   # pin to a core, -1 to leave scheduling alone
+  max_fail: 5               # consecutive failed solves before the e-stop
+  max_stale: 200            # control ticks reusing old forces before the e-stop
+  weights:                  # state order is [pos, rpy, vel, omega]
+    pos: [1.0, 1.0, 50.0]
+    rpy: [25.0, 40.0, 1.0]   # raised together; pitch alone leaves roll de-weighted
+    vel: [2.0, 2.0, 1.0]
+    omega: [1.0, 1.0, 1.0]
+    force: 1.0e-5
+
+estimator:
+  # 'leg_odometry' IMU attitude + stance-foot odometry (the only option on hardware)
+  # 'truth'        simulator's /odometry/filtered, for isolating estimation error
+  # leg_odometry is the default so the tuning that ships is the tuning the real
+  # robot runs; use --set estimator.source=truth to isolate estimation error.
+  source: leg_odometry
+  # 25 Hz let touchdown transients (a landing foot still moving reads as body
+  # velocity) through to the Raibert placement, which at 0.8 m/s turned into
+  # ~10 cm of placement noise and a fall. 10 Hz filters it; the ~16 ms of extra
+  # lag is well inside what the placement loop tolerates.
+  vel_filter_hz: 10.0
+  height_filter_hz: 20.0
+  # Foot force above which a planned stance foot is trusted. Note
+  # unitree_simulation reports a constant 39.4 N on contact, so in sim this is
+  # only a contact flag, not a force.
+  contact_force_threshold: 20.0
+  foot_radius: 0.022        # foot frame height when resting on flat ground
+
+handover:
+  # 'sim' hands over by itself in simulation only; 'always' / 'never' force it
+  auto_unlock: sim
+  settle_dq: 0.05           # joint speed below which the robot counts as settled
+  settle_time: 0.5          # how long it must stay settled before handover
+  # The interface blends kp 150 -> 0 over this many seconds of WALL time. During
+  # the blend the position hold and the MPC's stance forces add, roughly 2x mg,
+  # which launches the robot -- so keep it short.
+  transition: 0.001
+  # Hold the gait clock at zero until the blend finishes. Swinging against a
+  # kp=137 position hold just integrates tracking error into torque.
+  gait_after_blend: true
+
+safety:
+  max_tilt: 0.6             # roll/pitch e-stop threshold, rad (0 disables)
+  estop_kd: 3.0             # damping applied once stopped
+
+sim:
+  # Take the clock from the /lowstate tick count. The simulator steps a fixed
+  # 1/500 s per message whatever the wall clock does, so counting ticks IS
+  # simulated time; using the wall clock runs the gait ahead of the physics.
+  clock: ticks              # ticks | wall
+  # Put the simulated robot back at its start pose before handing over,
+  # so a run always begins from the same nominal state instead of
+  # wherever the previous one left it collapsed.
+  reset_on_start: true
+  reset_settle: 1.0         # seconds to let it settle after the reset
+
+teleop:
+  input: auto               # keyboard | joystick | auto | none
+  # Constant command applied at handover, for repeatable headless runs.
+  # Left at zero the robot trots in place.
+  constant:
+    x_vel: 0.0
+    y_vel: 0.0
+    yaw_rate: 0.0
+  unlock_button: null       # e.g. BTN_TR; null auto-picks
+  joystick_path: null
+  joystick_name: null
+
+diagnostics:
+  # CSV of commanded vs measured foot position per leg, body frame with yaw
+  # removed. Plot it with scripts/plot_foot_tracking.py.
+  foot_log: null
