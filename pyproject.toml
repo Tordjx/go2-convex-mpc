@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "convex-mpc-unitree-go2"
 version = "1.0.0"
-requires-python = ">=3.10,<3.11"
-description = "Convex MPC controller stack for Unitree Go2"
+requires-python = ">=3.10"
+description = "DCM step planner + convex SRBD MPC for the Unitree Go2"
 readme = "README.md"
 
 [tool.setuptools]
@@ -14,6 +14,3 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-go2_ros2 = ["*.yaml"]
