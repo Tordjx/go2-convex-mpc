@@ -1,33 +1,16 @@
-name: go2-convex-mpc
+# The controller runs inside the `unitree_control_interface` micromamba env,
+# which already provides rclpy, the unitree_go messages and numpy<2 (see
+# scripts/go2.sh).  Everything this package adds on top is listed here; install
+# it into that env rather than creating a second one, or the ROS side and the
+# controller side end up in different interpreters.
+#
+#   micromamba activate unitree_control_interface
+#   micromamba install -f environment.yml
+#   pip install -e .
+name: unitree_control_interface
 channels:
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.10
   - numpy[version='<2']
-  - pinocchio
-  - matplotlib[version='>=3.7,<3.9']
-  - scipy
-  - libgcc-ng
-  - libstdcxx-ng
-  - casadi
-  - myst-parser
-  - cmake
-  - pkg-config
-  - boost-cpp
-  - ninja
-  - eigenpy
-  - eigen
-  - assimp
-  - console_bridge
-  - urdfdom_headers
-  - tinyxml2
-  - urdfdom
-  - hpp-fcl
-
-  - pip
-  - pip:
-      - mujoco==3.1.6
-      - -e .
-
-
+  - proxsuite            # both QPs: the DCM step planner and the SRBD MPC
+  - matplotlib           # scripts/plot_lowstate.py only, not the control loop

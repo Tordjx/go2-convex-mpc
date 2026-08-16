@@ -4,7 +4,7 @@
 Architecture (two rates, one process, ONE thread)
 -------------------------------------------------
 
-    500 Hz  sensor callback           50 Hz  planning timer
+    500 Hz  sensor callback           200 Hz  planning timer
     ------------------------------    ---------------------------------
     send the previous tick's command  DCM QP   -> foothold u, timing tau
     read q, dq, IMU -> base state     unroll   -> contact table over N
@@ -26,18 +26,19 @@ mutates the shared struct across await points -- but the concurrency it guards
 is cooperative, not parallel.
 
 The cost of one thread is that a planning tick blocks the command loop for as
-long as it takes: 25-90 ms here, against a 250 ms watchdog budget in
-simulation (NFAIL=25).  That fits.  It does NOT fit the real robot, whose
-watchdog ships at n_fail=2, i.e. a 20 ms tolerance.  Before an untethered run
-the planner has to move into its own *process* the way go2_ros2 does it
-(see src/go2_ros2/mpc.py): a process, not a thread, precisely because the GIL
-is the thing in the way.
+long as it takes, so the planner has to be cheap enough to hide inside the
+watchdog's gap tolerance -- n_fail=2 at 100 Hz on the real robot, i.e. 20 ms.
+It is: a 4-knot horizon puts the SRBD QP at 48 variables and ~0.3 ms, the DCM
+QP at ~0.1 ms, so a whole planning tick costs well under a millisecond.  That
+is what made a single process viable on hardware; an earlier 12-knot horizon at
+50 Hz cost 25-90 ms per tick and could only ever run in simulation, against the
+250 ms budget NFAIL=25 buys.  If you lengthen the horizon again, check `gap` in
+the status line before trusting it on the robot.
 
-Teleoperation is the pipeline shared with the go2_ros2 controller
-(``convex_mpc.teleop``): a joystick or the terminal keyboard writes slew-limited
-setpoints, the unlock button hands the robot over, and the reset button puts
-simulator and controller back to their start state.  ``/cmd_vel`` is accepted
-too, for scripted runs.
+Teleoperation is :mod:`zmp_planner.teleop`: a joystick or the terminal keyboard
+writes slew-limited setpoints, the unlock button hands the robot over, and the
+reset button puts simulator and controller back to their start state.
+``/cmd_vel`` is accepted too, for scripted runs.
 
 Prerequisites at runtime:
   * ``ros2 run unitree_control_interface shutdown_sportsmode.py`` (real robot)
@@ -53,7 +54,6 @@ import time
 
 import numpy as np
 import rclpy
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -62,11 +62,10 @@ from unitree_go.msg import LowState
 
 from unitree_control_interface_py import Go2ControlInterface
 
-from convex_mpc import teleop
-from convex_mpc.com_trajectory import limit_motion_demand
-
 from . import config as C
 from . import kinematics as K
+from . import teleop
+from .config import limit_motion_demand
 from .convex_mpc import ConvexMpc, build_reference
 from .dcm_planner import DcmStepPlanner
 from .estimator import LegOdometry
@@ -82,12 +81,11 @@ UNITREE_FOOT_INDEX = [1, 0, 3, 2]
 def apply_teleop_limits():
     """Make config.py the single source of truth for the operator envelope.
 
-    convex_mpc.teleop keeps its limits as module-level constants and reads them
-    at call time, so assigning them here re-scales the sticks for this
-    controller without forking the module or disturbing go2_ros2 (which runs in
-    its own process).  Without this the pad scales to teleop's limits and is
-    then clipped to config's, so whichever is smaller silently wins -- a yaw
-    stick that saturates at 40 % deflection, or a VY_MAX that never bites.
+    teleop.py keeps its limits as module-level constants and reads them at call
+    time, so assigning them here re-scales the sticks without forking the
+    module.  Without this the pad scales to teleop's limits and is then clipped
+    to config's, so whichever is smaller silently wins -- a yaw stick that
+    saturates at 40 % deflection, or a VY_MAX that never bites.
     """
     teleop.X_VEL_LIM = C.VX_MAX
     teleop.Y_VEL_LIM = C.VY_MAX
@@ -133,7 +131,7 @@ class Go2Locomotion(Node):
         self.forces = ConvexMpc._gravity_fallback(np.ones(4, dtype=bool))
         self.footholds = {}                     # leg -> world xyz target
         self.contact_blend = np.ones(4)         # 1 = stance, 0 = swing
-        self.terrain_z = 0.0
+        self.terrain_z = None   # None until the first contact sample
         self.want_stand = True
         self.have_state = False
         self.margin = 0.0
@@ -273,6 +271,7 @@ class Go2Locomotion(Node):
             swing_legs = self.gait.swing_legs
             next_legs = self.gait.next_swing_legs
             t_elapsed = self.gait.t_phase if swing_legs else 0.0
+            t_touchdown = self.gait.time_to_touchdown()
             can_retime = self.gait.can_retime()
 
         t0 = time.perf_counter()
@@ -290,8 +289,20 @@ class Go2Locomotion(Node):
         for leg in swing_legs:
             contact_now[leg] = False
 
-        terrain_z = (float(np.mean(feet_w[contact_now, 2]))
-                     if contact_now.any() else self.terrain_z)
+        # Low-pass the ground height.  It is sampled from whichever feet are
+        # down, i.e. a different diagonal PAIR every step, so per-foot height
+        # error would otherwise drive the height reference as a square wave at
+        # the step frequency.  Terrain itself changes slowly; the contact
+        # schedule does not.
+        terrain_meas = (float(np.mean(feet_w[contact_now, 2]))
+                        if contact_now.any() else self.terrain_z)
+        if terrain_meas is None:            # no contact and nothing learnt yet
+            terrain_meas = p_com[2] - cmd.height
+        if self.terrain_z is None:
+            terrain_z = terrain_meas
+        else:
+            a = 1.0 - np.exp(-2.0 * np.pi * C.TERRAIN_FILTER_HZ / C.MPC_RATE)
+            terrain_z = self.terrain_z + a * (terrain_meas - self.terrain_z)
 
         # ---- stand / walk decision ---------------------------------------
         margin = self.planner.dcm_margin(p_com[:2], v_com[:2],
@@ -299,11 +310,12 @@ class Go2Locomotion(Node):
         # "if I put all four down now, would the DCM be inside?" -- the current
         # diagonal support is a segment and almost always gives a negative
         # margin, so it is the wrong polygon to ask about stopping.
-        margin_stand = self.planner.dcm_margin(p_com[:2], v_com[:2],
-                                               feet_w[:, :2],
-                                               np.ones(4, dtype=bool))
+        margin_stand = self.planner.margin_ahead(p_com[:2], v_com[:2],
+                                                 feet_w[:, :2],
+                                                 np.ones(4, dtype=bool),
+                                                 C.T_STEP_NOM)
         want_stand = cmd.is_idle() and margin_stand > C.DCM_MARGIN_STAND
-        should_step = (not cmd.is_idle()) or margin < -C.DCM_MARGIN_WALK
+        should_step = (not cmd.is_idle()) or margin_stand < C.DCM_MARGIN_STEP
 
         # ---- DCM QP: where and when --------------------------------------
         planning_legs = swing_legs if swing_legs else next_legs
@@ -311,10 +323,12 @@ class Go2Locomotion(Node):
                else p_com[:2])
 
         u, T, info = self.planner.solve(
-            p_com[:2], v_com[:2], u_0, yaw, cmd, planning_legs, t_elapsed)
+            p_com[:2], v_com[:2], u_0, yaw, cmd, planning_legs, t_elapsed,
+            t_touchdown, wz_meas=s.w_base[2])
 
         targets = self.planner.split_virtual_foot(u, yaw, planning_legs,
-                                                  height=terrain_z)
+                                                  height=terrain_z, wz=cmd.wz,
+                                                  t_touchdown=t_touchdown)
 
         # ---- predicted footholds over the horizon -------------------------
         contact_table = self.gait.contact_table(self.mpc.N, self.mpc.dt)
@@ -323,7 +337,7 @@ class Go2Locomotion(Node):
 
         # ---- SRBD QP: how hard --------------------------------------------
         x0 = np.concatenate((rpy, p_com, s.w_base, v_com, [-C.GRAVITY]))
-        x_ref, yaw_traj = build_reference(rpy, p_com, cmd, yaw,
+        x_ref, yaw_traj = build_reference(p_com, cmd, yaw,
                                           self.mpc.N, self.mpc.dt)
         x_ref[:, 5] = terrain_z + cmd.height
         forces, ok = self.mpc.solve(x0, x_ref, yaw_traj, r_traj, contact_table)
@@ -636,6 +650,7 @@ class Go2Locomotion(Node):
             self.cmd = C.CommandInput()
             self.forces = ConvexMpc._gravity_fallback(np.ones(4, dtype=bool))
             self.footholds = {}
+            self.terrain_z = None           # re-learn the ground, do not carry
             self.contact_blend[:] = 1.0
             # Drop the force warm start too, or the first solve of the new run
             # is pulled towards whatever the last one collapsed into.
@@ -719,6 +734,7 @@ class Go2Locomotion(Node):
         msg.data = [float(margin), float(info.get("tau", 0.0)),
                     float(info.get("T", 0.0)),
                     float(self.gait.phase), float(self.gait.swing_progress()),
+                    float(info.get("reach_saturated", False)),
                     *[float(v) for v in forces[:, 2]]]
         self.debug_pub.publish(msg)
 

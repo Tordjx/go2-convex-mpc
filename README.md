@@ -1,229 +1,599 @@
-# MPC Locomotion Control of the Unitree Go2 Quadruped Robot in MuJoCo
-This repository implements a **Convex Model Predictive Controller (MPC)** for the Unitree Go2 quadruped robot, including contact-force optimization, centroidal linearized dynamics, Raibert-style foot planning, swing-leg path generation and MuJoCo simulation.
+# go2-dcm-mpc
 
-Developed as part of the **UC Berkeley Master of Engineering (MEng)** capstone project in Mechanical Engineering.
+DCM step planner + convex SRBD MPC for the Unitree Go2, running on hardware
+through [`unitree_control_interface`](https://github.com/inria-paris-robotics-lab/unitree_control_interface).
 
-## Introduction
+The controller decides **where** to put the next foot and **when** to put it
+down by solving a 5-variable QP, then decides **how hard** each foot pushes by
+solving a 48-variable convex MPC, then maps that onto joints at 500 Hz. Foothold
+*and* step timing are optimised together; the contact *sequence* is not.
 
-The controller is designed following the methodology described in the following publication:
-
-> **"Dynamic Locomotion in the MIT Cheetah 3 Through Convex Model-Predictive Control"**  
-> https://dspace.mit.edu/bitstream/handle/1721.1/138000/convex_mpc_2fix.pdf
-
-The objective of this project is to reproduce the main ideas presented in the paper — particularly the **contact-force MPC formulation**, convex optimization structure, and robust locomotion behavior—while integrating them into a modern, modular robotics control pipeline.
-
-## Locomotion Capabilities
-
-The controller achieves the following performance in MuJoCo simulation:
-
-### Linear Motion
-- **Forward speed:** up to **0.8 m/s**
-- **Backward speed:** up to **0.8 m/s**
-- **Lateral (sideways) speed:** up to **0.4 m/s**
-<p align="center">
-  <img src="media/forward_walking.gif" width="300">
-  <img src="media/side_walking.gif" width="300"><br/>
-  <sub><b>examples/ex02</b>: Forward walking &nbsp;&nbsp; <b>examples/ex03</b>: Side walking</sub>
-</p>
-
-### Rotational Motion
-- **Yaw rotational speed:** up to **4.0 rad/s**
-
-<p align="center">
-  <img src="media/yaw_rotation.gif" width="600"><br/>
-  <sub><b>examples/ex04</b>: Trot rotation</sub>
-</p>
-
-
-### Supported Gaits
-- Trot gait (tested at 3.0 Hz with 0.6 duty cycle)
-
-## Controller Overview
-
-Our motion control stack includes:
-
-- **Centroidal MPC (~30-50 Hz)**  
-Contact-force–based MPC implemented via **CasADi** using OSQP, solving a convex QP each cycle. The prediction horizon spans one full gait cycle, divided into 16 time steps.
-
-- **Reference Trajectory Generator (~30-50 Hz)**  
-Generates centroidal trajectory for MPC based on user input.
-
-- **Swing/Stance Leg Controller (200 Hz)**  
-    - Swing-phase: impedance control with foot trajectory and force tracking
-    - Stance-phase: joint torque computation to realize MPC contact forces
-
-- **Gait Scheduler and Foot Trajectory Generator (200 Hz)**  
-    - Determines stance/swing timing
-    - Compute touchdown position for swing-foot using Raibert style foot placement method and - - Compute swing-leg trajectory using minimal jerk quintic polynomial with adjustable apex height
-
-## Libraries Used
-
-### Physics Simulation
-- **MuJoCo** — https://github.com/google-deepmind/mujoco
-
-### Kinematics and Dynamics
-- **Pinocchio** — https://github.com/stack-of-tasks/pinocchio
-
-## Installation and Dependencies
-Linux is recommended, other OS not tested.
-### 1. Clone the repository
-```bash
-git clone https://github.com/elijah-waichong-chan/go2-convex-mpc.git
-cd go2-convex-mpc
+```
+                 200 Hz                                   500 Hz
+  ┌────────────────────────────────────────┐   ┌──────────────────────────┐
+  │ gait state machine   fixed sequence    │   │ FK  → foot positions     │
+  │        ↓             adaptive durations│   │ clock advance            │
+  │ DCM QP     5 vars, 2 eq  → u, τ        │   │ stance: τ = −Jᵀ Rᵀ f     │
+  │        ↓                               │──▶│ swing : IK on Bézier arc │
+  │ contact table over 4 knots             │   │ gain blend, τ clamp      │
+  │        ↓                               │   │ send_command()           │
+  │ SRBD QP  48 vars, 112 ineq → GRFs      │   └──────────────────────────┘
+  └────────────────────────────────────────┘
 ```
 
-### 2. Create a Conda environment
-```bash
-conda env create -f environment.yml
-conda activate go2-convex-mpc
+Both QPs are solved with **proxsuite**.
+
+---
+
+## 1. Why a DCM template at all
+
+Under the linear inverted pendulum model — constant CoM height `h`, point
+support at `u`, massless legs, zero angular momentum — the CoM obeys
+
+```
+ẍ = ω²(x − u),        ω = √(g/h) = 5.54 s⁻¹  at h = 0.32 m
 ```
 
-If you see import errors (e.g., ModuleNotFoundError: convex_mpc) rerun:
-```bash
-pip install -e .
+This is a saddle: one stable eigenvalue, one unstable. Splitting it out, the
+**divergent component of motion**
+
+```
+ξ = x + ẋ/ω          ⟹    ξ̇ = ω(ξ − u)
 ```
 
-### 3. Quick check
-Recommended on Linux if you have pip --user packages installed:
-```bash
-export PYTHONNOUSERSITE=1
-```
-Run import check:
+carries the entire instability in a *first-order* equation. Everything the
+controller has to stabilise is in `ξ`; the remaining mode takes care of itself.
+That reduction is what makes a 5-variable QP sufficient to place a foot.
 
-```bash
-python - <<'PY'
-import mujoco, pinocchio, casadi, convex_mpc
-print("mujoco:", mujoco.__version__)
-print("pinocchio:", pinocchio.__version__)
-print("casadi:", casadi.__version__)
-print("convex_mpc: OK")
-PY
+Integrating over a step of duration `T` from support point `u₀`:
+
+```
+ξ(T) = (ξ₀ − u₀)·e^{ωT} + u₀
 ```
 
-## Run Examples
-Run any demo from the repo root:
-```bash
-python -m examples.ex00_demo
-python -m examples.ex01_trot_in_place
-python -m examples.ex02_trot_forward
-python -m examples.ex03_trot_sideway
-python -m examples.ex04_trot_rotation
+### The change of variable that keeps it convex
+
+At the end of the step we want the DCM to sit a fixed offset `b` from the *next*
+foothold `u`, i.e. `ξ(T) = u + b`. Written out:
+
+```
+u + b = (ξ₀ − u₀)·e^{ωT} + u₀
 ```
 
-### Interactive Teleoperation
-Drive the robot yourself in a live MuJoCo viewer (no pre-scripted command schedule, no replay):
-```bash
-python -m examples.ex05_teleop                          # keyboard
-python -m examples.ex05_teleop --input joystick         # gamepad (evdev, Linux)
-python -m examples.ex05_teleop --list-joysticks         # show connected devices
-python -m examples.ex05_teleop --gait-hz 2.5 --gait-duty 0.65 --realtime 0.5 --plot
+With `T` as a decision variable this is nonlinear — the unknown sits in an
+exponent, multiplying another unknown. Khadiv et al.'s trick is to optimise over
+
+```
+τ = e^{ωT}
 ```
 
-Options:
+instead. Since `ξ₀` and `u₀` are *measured constants* at solve time, the
+constraint becomes **linear** in `(u, b, τ)`:
 
-| Flag | Meaning |
-| --- | --- |
-| `--input {keyboard,joystick,auto}` | which device drives the commands (`auto` tries the joystick, falls back to keyboard) |
-| `--joystick-path` / `--joystick-name` | which evdev device to open (path wins; by default the first gamepad found) |
-| `--list-joysticks`, `--joystick-monitor` | inspect devices / check the axis mapping live |
-| `--axis-forward`, `--axis-lateral`, `--axis-yaw`, `--axis-heave`, `--axis-roll`, `--axis-pitch`, `--axis-height` | override the detected axis, e.g. `-ABS_Z` |
-| `--gait-hz`, `--gait-duty` | gait scheduler settings; these also set the MPC horizon/rate |
-| `--realtime` | target real-time factor (`0.5` = half speed) |
-| `--plot` | plot GRF / torque / state and solve-time logs after the viewer closes |
-
-#### Keyboard
-With the viewer window focused:
-
-| Key | Action |
-| --- | --- |
-| `W` / `S` | forward / backward velocity (±0.1 m/s per press, limit ±0.8) |
-| `A` / `D` | left / right velocity (±0.1 m/s per press, limit ±0.4) |
-| `Q` / `E` | yaw rate left / right (±0.4 rad/s per press, limit ±3.0) |
-| `T` / `G` | vertical velocity up / down (±0.05 m/s per press, limit ±0.15) |
-| `J` / `L` | roll rate left / right (±0.2 rad/s per press, limit ±1.0) |
-| `I` / `K` | pitch rate nose up / down (±0.2 rad/s per press, limit ±1.0) |
-| `R` / `F` | body height up / down (±0.01 m, range 0.20–0.34) |
-| `H` | zero the roll/pitch rates and level the body out |
-| `Space` | zero every rate command and level out (trot in place) |
-| `P` | pause / resume physics |
-| `Backspace` | reset the robot to its initial pose |
-| `Esc` | quit |
-
-#### Joystick
-Requires `python-evdev` (`pip install evdev`) and read access to `/dev/input/event*` (typically the `input` group).
-
-| Control | Action |
-| --- | --- |
-| Left stick Y / X | forward-backward / lateral velocity (full deflection = command limit) |
-| Right stick X / Y | yaw rate / vertical velocity |
-| D-pad X / Y | roll rate / pitch rate |
-| Analog triggers (pads that have them) | absolute body height around 0.27 m |
-| `BTN_SOUTH` (A) | reset the robot to its initial pose |
-| `BTN_NORTH` (Y) | pause / resume physics |
-| `BTN_EAST` (B) | zero every rate command and level out |
-
-Axis ranges and axis roles are read from the device (`EVIOCGABS`) rather than assumed, because pads disagree on both. An XInput pad reports the right stick on `ABS_RX`/`ABS_RY` with analog triggers on `ABS_Z`/`ABS_RZ`; a DirectInput pad such as the Logitech Cordless RumblePad 2 reports the right stick on `ABS_Z`/`ABS_RZ` and has no analog triggers, and raw ranges run anywhere from `0..255` to `-32768..32767`. The per-axis hardware deadzone (`flat`) is honoured too.
-
-Check what was detected, and drive the mapping without launching the sim:
-```bash
-python -m examples.ex05_teleop --list-joysticks    # devices, axis ranges, detected roles
-python -m examples.ex05_teleop --joystick-monitor  # live commands as you move the sticks
 ```
-Force a specific axis if the guess is wrong (a leading `-` inverts):
-```bash
-python -m examples.ex05_teleop --input joystick --axis-yaw -ABS_RZ --axis-height -ABS_HAT0Y
+u + b − (ξ₀ − u₀)·τ = u₀
 ```
 
-#### Attitude and vertical commands
-Roll and pitch are commanded as **rates**, which `ComTraj.generate_traj` integrates into an attitude setpoint bounded by `ROLL_PITCH_REF_LIM` (0.30 rad). Releasing the stick therefore *holds* the current tilt; `H` / `Space` / `BTN_EAST` levels the body again. The bound exists because the centroidal dynamics are linearized about a level body and the Raibert foot planner assumes one — larger tilts leave the regime the model is valid in.
+Two equalities, five unknowns `z = [uₓ, u_y, bₓ, b_y, τ]`. Recovering the timing
+afterwards is just `T = ln(τ)/ω`. Nothing was relaxed or linearised away — this
+is an exact reformulation, and it is the whole reason foothold and timing can be
+optimised *jointly* rather than in sequence.
 
-Vertical velocity integrates the body-height setpoint and is also passed to the MPC as a velocity feedforward, so the position and velocity references stay consistent. On a pad with analog triggers the absolute-height axis still works; it defers to the stick whenever a vertical velocity is commanded.
+### The rest of the QP
 
-If attitude commands feel sluggish, the reason is in the cost matrix rather than the interface: `COST_MATRIX_Q` weights roll 10 / pitch 20 but all three angular rates only 1 ([centroidal_mpc.py:12](src/convex_mpc/centroidal_mpc.py#L12)). Raise the `ωx`/`ωy` entries to track commanded attitude rates more aggressively.
+Cost is a weighted pull towards steady-state walking values:
 
-Whichever device is used, the input drives a setpoint that is slew limited before reaching the reference generator, so the MPC never sees a step command. If the machine cannot sustain real time, the sim runs as fast as it can instead of trying to catch up — use `--realtime` to deliberately slow it down.
+```
+min ‖u − u_nom‖²_{W_u} + ‖b − b_nom‖²_{W_b} + W_τ(τ − τ_nom)²
+```
 
-### Plots
-After running each example script, summary plots will be generated
+- `b_nom` comes from the steady-state condition `(e^{ωT_nom} − 1)·b = v_cmd·T_nom`.
+- `u_nom` is the swinging pair's hip midpoint advanced by the **commanded**
+  velocity — the Raibert heuristic surviving as a *reference* rather than as the
+  control law.
+- `τ_nom = e^{ω·t_remaining}`.
 
-The figures below are generated from running **`examples/ex00_demo.py`**:
-#### MPC Runtime Performance
-<p align="center"> <img src="media/mpc_timing_stats.png" width="700"><br/> <sub> <b>MPC iteration timing.</b> Average model update time ≈ 1.03 ms, average QP solve time ≈ 1.67 ms, total MPC cycle time ≈ 2.70 ms, running comfortably within a 48 Hz real-time budget (20.8 ms). </sub> </p>
+Inequalities are a kinematic reach box on `u` (0.14 × 0.07 m from the hip) and
+bounds `τ ∈ [τ_min, τ_max]`. **The box is expressed in the body frame** — the two
+constraint rows carry `Rz(yaw)ᵀ` — because leg reach is a property of the leg,
+not of the world. See "bugs worth knowing about" below.
 
-#### MPC State, Force, and Torque Logs
-<p align="center"> <img src="media/mpc_state_force_logs.png" width="900"><br/> <sub> <b>Centroidal MPC logs.</b> Optimized ground reaction forces for all four feet, joint torques, center-of-mass position and velocity, ZYX Euler angles, and body angular velocities during a command-scheduled locomotion sequence. </sub> </p>
+Two details that were not cosmetic:
 
-## Updates
-02/18/2026
-- Implemented new method to discretize dynamics
-- Iteration speed is 57.4% faster, or roughly 1.57x speedup
-- Fixed quaternion order bug in go2_robot_data
+**`τ` is parameterised over the time *remaining* in the step, not the full
+step.** Re-solving at every tick with a full-step `τ` asks each time for a
+foothold `e^{ωT} ≈ 5.9×` the current DCM offset away — positive feedback. It
+produced a steady curving drift (1.07 m lateral over 1.69 m forward). With
+remaining time, `τ → 1` at touchdown and `u →` the instantaneous capture point.
 
-12/24/2025
-- Added URDF and MJCF model to the repo.
-- Simplified installation steps — no longer need to download URDF models and the `unitree_mujoco` library.
-- Restructured the repo into a proper Python package
-- Added `pyproject.toml` so the project can be installed
-- Added a Conda `environment.yml` to automate dependency setup
-- Added `examples/` demos
+**The reach box is anchored on *measured* velocity while `u_nom` uses
+*commanded* velocity.** The two differ by `(v_cmd − v_meas)·t_left`. Anchoring
+the box on `u_nom` let that gap pass straight into the foothold: commanding
+0.8 m/s while travelling 0.3 planted the foot 0.15 m ahead of its own hip, whose
+braking impulse slowed the robot further and widened the gap again. Separating
+them makes the box a statement about the *leg* rather than about the
+operator's intention.
 
+### Why this also kills the shuffle
 
-12/21/2025
-- Reduced the overall controller loop from 1000 Hz → 200 Hz in preparation for real-time deployment; no observed performance degradation.
-- The MPC update rate remains ~30–50 Hz, depending on gait frequency.
+When the DCM sits comfortably inside the support polygon, the `τ` needed to
+reach the nominal `b` blows up, so the solution saturates against `τ_max`.
+"Do not step when there is nothing to do" becomes a constraint the solver
+respects, not a hand-written special case. The gait machine backs this up
+structurally: `Phase.STAND` has no clock to advance.
 
-11/28/2025:
-- Significantly faster model update and solving time per MPC iteration. Better matrix construction, implemented warm start, reduced redundant matrix update.
-- Updated solve time plot style
-- Updated motion demo in testMPC.py
+---
 
-11/26/2025:
-- The controller is capable of full 2D motion and yaw rotation.
-- The QP solve time for each MPC iteration are currently not capable of real-time control yet. This will be address in future updates with restructuring of the QP and more efficient matrix update.
-- To adjust the cost matrix, go to centroidal_mpc.py
-- To adjust the gait frequency and duty cycle, go to test_MPC.py
-- To adjust the friction coefficient, go to centroidal_mpc.py, remember to change MuJoCo setting too.
-- To adjust swing leg trajectory height, go to gait.py
-- To adjust gait(phase offset), go to gait.py
-- To adjust the desired motion, go to Trajectory Reference Setting in test_MPC.py
-- To run the simulation and see the plotted results, run test_MPC.py
+## 2. Convex MPC over single rigid body dynamics
+
+Di Carlo et al. (IROS 2018), essentially as published.
+
+**State (13):** `x = [rpy | p | ω | v | g]` — gravity is augmented into the state
+so the dynamics are linear rather than affine, which is what lets the condensed
+problem be a plain QP.
+
+**Input (12):** `u = [f_FL | f_FR | f_RL | f_RR]`, world-frame ground reaction
+forces.
+
+```
+d(rpy) = Rz(yaw)ᵀ ω          (yaw-only linearisation of the ω → Euler rate map)
+d(p)   = v
+d(ω)   = I_g⁻¹ Σᵢ [rᵢ]× fᵢ
+d(v)   = (1/m) Σᵢ fᵢ + g
+```
+
+Each knot is discretised with a second-order ZOH, then the horizon is
+**condensed** to `X = A_qp x₀ + B_qp U` so the only decision variables are the
+forces. Cost is state tracking + force regularisation + a first-difference
+penalty on the forces.
+
+The contact schedule enters as **parameters, never as variables**: a swing
+foot's force box collapses to zero. That is precisely what keeps the problem
+convex, and precisely why the gait had to be decided upstream.
+
+Two departures from the paper, both cheap:
+
+- `A_k`, `B_k` are rebuilt at every knot from the **predicted** yaw and the
+  **predicted** foot positions, instead of being frozen at the current state.
+  With the DCM planner supplying future footholds we have those for free, and it
+  removes the dominant modelling error at speed.
+- A first-difference penalty on the forces, which buys a lot of smoothness at
+  the joint level for one extra term in the Hessian.
+
+Friction is the standard pyramid approximation, `|fₓ| ≤ μf_z`, `|f_y| ≤ μf_z`,
+at μ = 0.5 — four linear rows per foot per knot.
+
+---
+
+## 3. What is decided where
+
+| Question | Decided by | How |
+|---|---|---|
+| Which legs swing together | **hardcoded** | `config.SWING_PAIRS` |
+| Whether to step at all | DCM margin + hysteresis | `Phase.STAND` has no clock |
+| *Where* to step | DCM QP | foothold `u` |
+| *When* to touch down | DCM QP | `τ = e^{ω·t_remaining}`: 0.29 s cruising, 0.20 s shoved |
+| How hard each foot pushes | convex MPC | GRFs over 4 knots |
+| Joint angles | per-leg branch | stance: none. swing: closed-form IK |
+
+The honest framing for an advisor: the gait **sequence** is a heuristic. What
+the planner buys is adaptive phase *durations* within that fixed sequence —
+exactly the scope of switching-time optimisation. Phases stretch and squeeze;
+they cannot be inserted, deleted, or reordered.
+
+### What this changes relative to vanilla convex MPC
+
+In Di Carlo's formulation the gait is a **clock**. A fixed-frequency periodic
+contact schedule is generated open-loop from `phase = (t·f) mod 1` plus per-leg
+offsets and a duty factor; footholds come from a Raibert heuristic; the MPC
+takes that schedule as a *parameter* and returns forces. Contact timing is never
+a decision variable, so the only closed-loop responses to a disturbance are
+different GRFs and a different Raibert foothold.
+
+The DCM QP replaces the clock with a feedback law. Its two outputs land in
+different places:
+
+| output | goes to | replaces |
+|---|---|---|
+| `u` (foothold) | `split_virtual_foot` → swing targets | the Raibert heuristic, which survives only as the QP's reference `u_nom` |
+| `τ = e^{ωT}` → `T` | `gait.set_duration()` | nothing — vanilla has no equivalent |
+
+Three concrete consequences:
+
+1. **`gait.t_duration` is rewritten every planning tick.** In vanilla it is
+   `1/(2f)` forever.
+2. **The MPC's own contact table changes shape.** `gait.contact_table()` unrolls
+   the *current adapted* duration, so the force solve is consistent with the
+   retiming rather than with a nominal clock.
+3. **`STAND` can exist at all.** A clock-driven gait trots in place forever;
+   here the clock stops, which is a timing decision the vanilla formulation
+   cannot express.
+
+The coupling matters more than either output alone: foothold and timing are
+decided by the *same* QP against the *same* equality constraint, so they trade
+off against each other. When the foothold saturates against leg reach, timing
+takes up the slack automatically. In vanilla they are not even in the same
+computation.
+
+---
+
+## 4. The 500 Hz layer
+
+Per leg, per tick:
+
+- **Stance:** `τ = −Jᵀ Rᵀ f` — the Jacobian *transpose*, not the inverse. Pure
+  torque, `kp = 0`, with `kd = 1.2` damping only to fight encoder noise.
+- **Swing:** closed-form IK onto the trajectory, `kp = 28`, `kd = 0.9`.
+  Horizontal motion is a quintic in normalised phase so velocity *and*
+  acceleration vanish at both ends — a nonzero horizontal velocity at touchdown
+  is what turns a clean footfall into a scuff. Vertical is a two-piece Bézier
+  through an 8 cm apex, blending into a small constant descent rate near
+  touchdown so contact is *made* rather than approached asymptotically.
+- **Gain blending** over 35 ms across each contact transition. Stepping the
+  gains instead of ramping them gives a visible kick at every footfall.
+- Torques clamped to `TAU_MAX` before they leave.
+
+The swing trajectory is re-evaluated against the *current* target every tick, so
+a foothold that moves mid-swing is tracked smoothly instead of jumping. After
+`COMMIT_FRACTION = 0.55` of the swing the duration is latched: Khadiv's
+formulation re-solves every tick, but on hardware a `τ` that keeps moving late
+in the swing rewrites the MPC's contact table mid-horizon, the solution jumps,
+the warm start goes cold and the forces chatter. Latching costs a little
+adaptivity and buys a lot of quiet.
+
+---
+
+## 5. Floating-base estimation
+
+The interface reports joint angles, joint velocities and an IMU — no base state,
+and without a CoM velocity there is no DCM, hence no planner at all.
+`estimator.py` rebuilds it from IMU attitude plus stance-foot odometry:
+
+```
+height    z = foot_radius − mean_stance(p_foot_z)
+velocity  v = −mean_stance(v_foot)        (a stance foot is fixed in world)
+```
+
+with every foot expressed relative to the base but in world axes. `x`/`y` is the
+integral of that velocity and therefore **drifts** — but only *relative*
+position is ever used, and the DCM is measured against the feet, which drift
+with it.
+
+Velocity is low-passed at 10 Hz. At 25 Hz, touchdown transients reached foot
+placement and cost an earlier controller a fall at speed; 10 Hz filters them for
+about 16 ms of extra lag.
+
+Using this package's own closed-form kinematics rather than Pinocchio's is
+deliberate: the same kinematics that place the feet also estimate the base, so
+an error in them shows up as a fall in simulation instead of being masked by a
+second model. In simulation `--set STATE_SOURCE=truth` swaps in the simulator's
+`/odometry/filtered` to isolate estimation error.
+
+---
+
+## 6. Real-time architecture
+
+Two rates, **one process, one thread**:
+
+```
+500 Hz  sensor callback           200 Hz  planning timer
+------------------------------    ---------------------------------
+send the previous tick's command  DCM QP   -> foothold u, timing τ
+read q, dq, IMU -> base state     unroll   -> contact table over N
+advance the gait clock            SRBD QP  -> ground reaction forces
+per-leg torque / impedance map
+```
+
+The planning timer never touches the actuators and the sensor callback never
+solves a QP; they meet at one mutex-protected struct. The command sent at the
+*top* of each tick carries the *previous* tick's torques, because the watchdog
+only cares that `/lowcmd` keeps arriving, and computing first would put this
+tick's cost inside its gap budget.
+
+**Handing the planner its own thread is the obvious design and it does not
+work.** With two 500 Hz LowState subscriptions (the interface's and this node's)
+plus a numpy-heavy QP, the GIL thrashes badly enough that the control callback
+measured **1134 ms** between commands, against 7 ms single-threaded. The lock is
+still needed — the planner mutates the shared struct — but the concurrency it
+guards is cooperative, not parallel.
+
+### Why it fits the hardware watchdog
+
+The real robot's watchdog ships at `n_fail=2` at 100 Hz, i.e. a **20 ms**
+tolerance on the gap between commands. In a single thread, a planning tick
+blocks the command loop for as long as it takes, so the planner must be cheap
+enough to hide inside that.
+
+| | horizon | rate | QP size | planning tick |
+|---|---|---|---|---|
+| earlier config | 12 × 30 ms | 50 Hz | 144 var, 336 ineq | 25–90 ms — simulation only |
+| **current** | 4 × 50 ms | 200 Hz | 48 var, 112 ineq | **< 1 ms** |
+
+Measured on this machine, 600 solves at 0.35 m/s:
+
+| | median | p95 | max |
+|---|---|---|---|
+| SRBD MPC | 0.30 ms | 0.35 ms | 0.99 ms |
+| DCM QP | 0.08 ms | 0.09 ms | 0.19 ms |
+
+Shortening the horizon and raising the rate is what moved this from "needs its
+own process" to "runs untethered in one thread". The 200 ms lookahead still
+straddles a step boundary, which is what the MPC actually needs it for. **If you
+lengthen the horizon again, watch `gap` in the status line before trusting it on
+the robot.**
+
+---
+
+## 7. Bring-up
+
+```bash
+# simulation, one terminal each
+./scripts/go2.sh sim
+./scripts/go2.sh watchdog
+./scripts/go2.sh zmp --sim                # joystick / keyboard teleop
+./scripts/go2.sh go                       # or the pad's unlock button
+
+# repeatable headless run, no operator
+./scripts/go2.sh zmp --sim --input none --const-x-vel 0.35
+```
+
+Real robot, after setting the NIC to a static 192.168.123.222/24:
+
+```bash
+SIM=0 ./scripts/go2.sh sportsmode-off
+SIM=0 ./scripts/go2.sh watchdog
+SIM=0 ./scripts/go2.sh zmp
+```
+
+The robot moves itself to `Q_STAND`, settles, then blends into the controller.
+`/cmd_vel` works for scripted commands and lands on the same slew-limited
+setpoints. The height stick drives `cmd.height`; the d-pad leans the body
+through `cmd.roll_ref` / `cmd.pitch_ref`.
+
+Anything in `config.py` can be overridden from the command line, checked against
+that module so a typo is an error rather than a silent no-op:
+
+```bash
+./scripts/go2.sh zmp --sim --set T_STEP_NOM=0.26 --set W_DCM_OFFSET=8
+./scripts/go2.sh zmp --dump-config
+```
+
+### Validate before touching hardware
+
+```bash
+./scripts/go2.sh zmp-check          # python -m zmp_planner.sim_check
+```
+
+Closed-loop against the same SRBD the MPC assumes, with perfect swing tracking.
+Optimistic about the low level, honest about the layer being tested: if it is
+unstable here, gain tuning at 500 Hz will not save it. Current results:
+
+| case | outcome |
+|---|---|
+| idle, `v_cmd = 0` | **0 steps**, 100 % standing, height held to ±2 mm — no shuffle |
+| forward 0.35 m/s | 1.70 m travelled, 5 cm lateral drift, step 0.293–0.313 s (7 % spread) |
+| walk then stop | settles into `STAND` and stays there |
+| **+0.55 m/s lateral shove** | survives; step duration drops 0.221 → **0.180 s** (41 % spread) |
+| standing, shoved 0.20–0.50 m/s | foot lifts within one planning tick; lateral travel 5–8 cm |
+
+The last case is the one the timing QP exists for. Foothold adjustment absorbs
+small disturbances on its own; only when it saturates against leg reach does
+retiming carry any of the load. A run where the shove case shows a *small*
+spread means the timing weight has gone stiff again.
+
+Shove *phase* matters as much as shove magnitude — a disturbance landing late in
+a swing is a different problem from one landing at liftoff. When tuning, sweep
+the push time across a full gait cycle rather than fixing it; a single push time
+will happily report a number that is an artefact of where the clock happened to
+be.
+
+### Watching a run
+
+```bash
+./scripts/go2.sh rviz                 # robot_state_publisher + bridge + rviz2
+ros2 topic echo /zmp_planner/debug    # margin, τ, T, phase, progress, reach-sat, f_z
+```
+
+---
+
+## 8. Bugs worth knowing about
+
+Every one of these looked fine on paper.
+
+1. **`τ` over the full step instead of the remaining time** — section 1.
+2. **Nominal footholds built from `HIP_OFFSET` alone**, dropping the abduction
+   link `L1 = 0.0955`. Stance width 9 cm instead of 28 cm. The robot was
+   laterally unstable *standing still* — `v_y` grew at roughly `e^{ωt}` — and no
+   weight tuning fixed it, because the support polygon genuinely was that
+   narrow. Use `config.FOOT_NOMINAL`.
+3. **The reach box was applied to `u`'s world components.** Leg reach is a
+   body-frame quantity; bounding it in world axes lets a yawed robot trade
+   longitudinal reach for lateral reach. At yaw 45° a purely forward command
+   leaked ~6 cm sideways, and the worst case (yaw 117°, old limits 0.20 × 0.10)
+   allowed **0.224 m** of body-lateral travel — past the 0.142 m half-track, so
+   the swing foot crossed the centreline and hit its neighbour. The two
+   constraint rows now carry `Rz(yaw)ᵀ`, and `u` is re-clipped to the box after
+   the solve rather than trusting the iterate.
+4. **`BODY_HEIGHT` outside `[HEIGHT_MIN, HEIGHT_MAX]`.** The teleop height
+   setpoint is *initialised* at `BODY_HEIGHT` but *clamped* into the window, so
+   at 0.40 against a 0.34 ceiling the setpoint snapped down the first time the
+   height axis moved and the body sank 6 cm at `HEIGHT_SLEW` — a slow collapse
+   while standing, which then "recovered" because it was simply the new height.
+   0.40 was untenable anyway: the knee clamp caps the base at 0.411 m, and at
+   that extension the leg's horizontal workspace collapses to **9.2 cm**, against
+   a reach box asking for 20.
+
+5. **The stand→walk trigger judged the DCM *now*, against the wrong polygon.**
+   `should_step` fired on `margin < -DCM_MARGIN_WALK` (0.075) — but that
+   threshold is sized for the *two-foot diagonal line* of a swing phase, where
+   the margin naturally runs −0.12 to −0.17, while the STAND decision is made
+   against the *four-foot* polygon where the margin runs up to +0.142. Requiring
+   it to go 0.075 m **negative** there meant a standing robot did not lift a
+   foot until its CoM was moving sideways at **1.20 m/s**. Worse, judging the
+   current DCM ignores that a step decision only pays off `T_STEP_NOM` later,
+   over which the DCM grows `e^{ωT} = 4.7×`. Both are fixed by deciding on
+   `margin_ahead()` — the DCM predicted one swing ahead, support held fixed —
+   against a threshold of 0. Measured on a 0.20 m/s standing push: reaction time
+   2.196 s → under one planning tick, peak `v_y` 0.591 → 0.247 m/s, lateral
+   travel 0.281 → 0.068 m. The old trigger's signature was a peak `v_y` of
+   ~0.6 m/s *regardless of push size* — it always waited for the divergence to
+   reach the threshold, which on hardware reads as "the leg moved at the last
+   moment".
+
+6. **The reach box was anchored on the wrong prediction.** The box bounds `u`
+   against `u_reach`, "where the hip will be at touchdown" — but that was
+   computed as `p_com + v·(T_STEP_NOM − t_elapsed)`, i.e. the CoM at the
+   *nominal* remaining time. Once the timing QP was given real authority it
+   routinely lands well before that, so the box was enforced around a point the
+   robot never reaches and the foot overshot by `v·(t_nominal − T)`. With a 2 cm
+   box at 0.9 m/s, touchdowns landed **7.3 cm** from the hip. Fixed by passing
+   the gait's actual `time_to_touchdown()` into the solve — and by dropping a
+   10 ms floor on it, which near touchdown predicted the hip further down the
+   track than it would be and biased the whole box forward. Touchdowns now sit
+   inside the box to within 1–2 mm at 0.9 m/s, the irreducible CoM prediction
+   error over one planning tick.
+
+   Note this bug was *created* by fixing the timing authority: the two times
+   were the same quantity while `τ` never moved. Worth remembering that
+   `t_left_nom` (the duration we want, the reference for `τ`) and
+   `time_to_touchdown()` (the duration we will get, the horizon for predicting
+   the hip) are different quantities that happened to coincide.
+
+7. **Yaw could not reach the step-timing decision at all.** The DCM recursion
+   is purely translational. Forward motion pushes the DCM out, the reach box
+   binds, and `τ` shrinks — the documented mechanism, and it works. But under
+   pure yaw the CoM barely moves, so `(ξ₀ − u₀)·τ ≈ 0` whatever `τ` does: no
+   pressure on timing, while the legs sweep through an arc the QP cannot see.
+   Spinning at 3 rad/s, the minimum gap between two feet was **12 mm**.
+
+   `STEP_REACH` does not catch this either, because it bounds where a foot
+   *lands*; the excursion is set at *liftoff*, by how far the body drove during
+   stance. Fixed by bounding `τ_max` with the leg itself:
+   `config.max_stance_for_reach()` inverts `foot_excursion()` for the longest
+   stance whose sweep still fits the leg, and the QP is told so. Yaw now
+   shortens the step the same way translation always did.
+
+   | | min foot-to-foot gap | steps |
+   |---|---|---|
+   | forward 0.35 m/s | 0.246 → 0.246 m | 29 → 29 |
+   | vx 0.30 + yaw 3.0 | 0.092 → 0.108 m | 17 → 22 |
+   | spin 3.0 rad/s | **0.012 → 0.111 m** | 13 → 21 |
+
+   Slow where it can be, quick only where the legs demand it.
+
+8. **The MPC lookahead did not cover a half-cycle.** At `4 × 0.05 = 0.20 s`
+   against a 0.47 s half-cycle, the MPC never saw the next liftoff coming, so it
+   could not load the diagonal pair before the other two left and the body
+   dropped at every transition. Measured z swing **12.4 → 4.4 mm** at 6 knots,
+   for 0.2 ms more solve time (0.39 → 0.59 ms median). Longer is *not* better:
+   past the current phase the contact table extrapolates with **nominal**
+   durations and the QP trusts it, so 8 and 10 knots were worse again (15 mm and
+   28 mm at 0.7 m/s). Aim for 0.7–0.8 of a half-cycle; `validate()` warns
+   outside that.
+
+9. **Ground height was sampled from the current contact pair.** During a trot
+   that is a *different pair every step*, so any per-foot height error entered
+   the MPC's height reference as a square wave at the step frequency (~2.5 mm
+   from a plausible ±5 mm spread) and the MPC tracked it faithfully. Terrain
+   changes slowly, the contact schedule does not — `terrain_z` is now low-passed
+   at `TERRAIN_FILTER_HZ`. Invisible in `sim_check`, where every foot is exactly
+   on the plane; it only bites on hardware.
+
+Bugs 3, 4, 5, 6, 7 and 8 are all *relations between two constants* — or between a
+constant and the geometry it is applied to — that read fine individually.
+`config.validate()` now checks them, and every other pair like them, at
+start-up:
+
+```bash
+./scripts/go2.sh zmp --dump-config          # runs validate() first
+```
+
+Also, on the joint ordering: `unitree_control_interface` already applies
+`_urdf_to_unitree_index_array` in both directions, so the callback hands over
+URDF order (`FL, FR, RL, RR`) and `send_command` wants it back. **Do not
+reintroduce a permutation** — an earlier revision applied it a second time,
+which swaps left and right legs. Verify on hardware anyway: hold one leg,
+command a small `tau_ff` on index 0, confirm FL is what moves.
+
+`INERTIA` is a composite estimate, not trunk-only URDF values (the legs
+contribute roughly 30 % of `Iyy`). Recompute with
+`pin.ccrba(model, data, q_nom, 0)` on your own URDF.
+
+---
+
+## 9. Known limitations
+
+- **LIPM assumptions.** Constant CoM height, point support, massless legs, zero
+  angular momentum. Fine on flat ground; degrades on slopes unless you go to the
+  variable-height / VRP extensions.
+- **A trot's diagonal support is a line segment**, so lateral DCM margin is
+  essentially zero. Roll authority comes entirely from GRF distribution across
+  the pair — the MPC's job, not the template's. This is why `dcm_margin` returns
+  a perpendicular distance for two contacts, and why the stand/walk decision is
+  evaluated against the *all-stance* polygon instead. It is also why **a slow
+  gait is bought with `T_DOUBLE`, not `T_STEP_NOM`**: a longer swing is a longer
+  fall sideways, while a longer double support is more time on a real polygon.
+  At a matched 1.25 Hz the difference is worth ~0.03 m of DCM margin and ~25
+  points of timing-adaptation range. See the table in `config.py`.
+- **One scalar `τ`** maps cleanly onto trot by symmetry and onto nothing else. A
+  crawl or an aperiodic sequence needs a different planner.
+- **Timing authority is a weight ratio, and the weights are not comparable at
+  face value.** `τ = e^{ωT} ≈ 5.9` moves by O(1) while the foothold moves by
+  O(0.05 m), so equal weights make the timing term ~400× the stiffer of the two.
+  At `W_STEP_TIMING = 1.0` the step duration was measurably *constant* even under
+  a 0.55 m/s shove. It is now 0.01, which gives ~7 % spread cruising and ~40 %
+  when shoved. Push it lower and the gait retimes continuously even undisturbed,
+  which chatters the MPC contact table. The `reach_saturated` flag in
+  `/zmp_planner/debug` marks the moments when timing should be taking over.
+- **Commanded torque ≠ realised torque.** The Go2 runs current control with a
+  torque constant; friction, gearing and thermal drift mean the realised force
+  differs from the MPC's, and nothing in this loop learns about that error.
+- **No WBC.** Stance legs get pure torque and swing legs get IK+PD, with nothing
+  enforcing joint limits, torque limits, or MPC/kinematics consistency jointly.
+  A WBIC-style QP (Kim et al. 2019) between the MPC and the joints is the
+  natural next increment — then `q` is owned by one layer for all four legs.
+
+---
+
+## 10. Where this sits relative to the thesis direction
+
+This is the strong classical baseline, not the endpoint. Free-time phase
+durations inside a whole-body OCP (aligator) get you the same timing adaptation
+without the LIPM template mismatch, at the price of a harder solve. Neither
+touches the contact *sequence* — only contact-implicit formulations or a search
+over modes do.
+
+---
+
+## Layout
+
+```
+src/zmp_planner/
+  config.py          every tunable constant; --set overrides any of them,
+                     and validate() rejects combinations that disagree
+  dcm_planner.py     the 5-variable foothold + timing QP
+  convex_mpc.py      the SRBD MPC and its reference generator
+  gait.py            contact state machine, horizon unrolling
+  swing.py           swing foot trajectory
+  kinematics.py      closed-form FK / IK / Jacobian for a Go2 leg
+  estimator.py       IMU + stance-foot leg odometry
+  controller_node.py the ROS 2 node: two rates, one thread
+  sim_check.py       ROS-free closed-loop check against the same SRBD
+  teleop.py          joystick / keyboard input layer
+  rviz_bridge.py     /lowstate -> /joint_states, out of process
+scripts/
+  go2.sh             bring-up helper for sim and hardware
+  go2_rviz.launch.py robot_state_publisher + bridge + rviz2
+  plot_lowstate.py   plot a recorded rosbag
+```
+
+## References
+
+- Di Carlo, Wensing, Katz, Bledt, Kim, *Dynamic Locomotion in the MIT Cheetah 3 through Convex Model-Predictive Control*, IROS 2018
+- Khadiv, Herzog, Moftah, Righetti, *Walking Control Based on Step Timing Adaptation*, T-RO 2020
+- Englsberger, Ott, Albu-Schäffer, *Three-Dimensional Bipedal Walking Control Based on Divergent Component of Motion*, T-RO 2015
+- Kim, Di Carlo, Katz, Bledt, Kim, *Highly Dynamic Quadruped Locomotion via Whole-Body Impulse Control*, IROS 2019
+
+## License
+
+See [LICENSE](LICENSE).

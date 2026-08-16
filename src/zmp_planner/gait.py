@@ -67,26 +67,57 @@ class GaitScheduler:
     def time_remaining(self):
         return max(self.t_duration - self.t_phase, 0.0)
 
-    def can_retime(self):
-        """After COMMIT_FRACTION the duration is frozen for this step.
+    def time_to_touchdown(self):
+        """How long until the pair currently being planned actually lands.
 
-        Khadiv's formulation re-solves every tick, but on hardware a tau that
-        keeps moving late in the swing rewrites the MPC contact table mid
-        horizon: the solution jumps, the warm start goes cold, forces chatter.
-        Latching costs a little adaptivity and buys a lot of quiet.
+        This is the horizon a foothold has to be predicted over, and it is NOT
+        T_STEP_NOM.  In a swing it is what is left of the (possibly retimed)
+        duration; in DS or STAND the pair being planned has not lifted yet, so
+        it is the overlap that remains plus a whole swing.
         """
-        return (self.phase in (Phase.SWING_A, Phase.SWING_B)
-                and self.swing_progress() < C.COMMIT_FRACTION)
+        if self.phase in (Phase.SWING_A, Phase.SWING_B):
+            return self.time_remaining()
+        if self.phase == Phase.DS:
+            return self.time_remaining() + C.T_STEP_NOM
+        return C.T_STEP_NOM
+
+    def can_retime(self):
+        """True while the QP is allowed to move this phase's duration at all.
+
+        Only a swing phase has a duration worth arguing about: STAND has no
+        clock and DS is a fixed handover.
+        """
+        return self.phase in (Phase.SWING_A, Phase.SWING_B)
 
     # ------------------------------------------------------------------
     # transitions
     # ------------------------------------------------------------------
     def set_duration(self, t_new):
+        """Apply the QP's requested phase duration, with a *directional* latch.
+
+        COMMIT_FRACTION used to freeze the duration outright, which cost more
+        than it looked: the retimable window is only COMMIT_FRACTION of a swing,
+        so the planner was deaf to disturbances for about half of every cycle,
+        and a shove arriving in the wrong half produced no timing response at
+        all (measured: 4-7 % duration spread worst-case against 39 % best-case).
+
+        The two directions are not symmetric, though.  *Lengthening* late is
+        what the latch was really protecting against -- the foot hovers, the
+        contact table stretches under the MPC mid-horizon and the forces
+        chatter.  *Shortening* late is the emergency response itself: it plants
+        the foot sooner, which is the whole point of step-timing adaptation and
+        which shrinks the contact table's swing block rather than stretching it.
+
+        So past COMMIT_FRACTION the duration may still come down, never up.
+        """
         if not self.can_retime():
             return
         t_new = float(np.clip(t_new, C.T_STEP_MIN, C.T_STEP_MAX))
         # never retime below what has already elapsed
-        self.t_duration = max(t_new, self.t_phase + 0.02)
+        t_new = max(t_new, self.t_phase + 0.02)
+        if self.swing_progress() >= C.COMMIT_FRACTION:
+            t_new = min(t_new, self.t_duration)
+        self.t_duration = t_new
 
     def request_step(self):
         """Leave STAND on the next tick."""

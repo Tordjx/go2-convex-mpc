@@ -86,19 +86,23 @@ def run(duration=6.0, cmd_schedule=None, verbose=True, push=None):
             # "if I put all four down now, would the DCM be inside?" -- the
             # current diagonal support is a segment and almost always gives a
             # negative margin, so it is the wrong polygon to ask about stopping
-            margin_stand = planner.dcm_margin(sim.p[:2], sim.v[:2],
-                                              sim.feet[:, :2],
-                                              np.ones(4, dtype=bool))
+            margin_stand = planner.margin_ahead(sim.p[:2], sim.v[:2],
+                                                sim.feet[:, :2],
+                                                np.ones(4, dtype=bool),
+                                                C.T_STEP_NOM)
             want_stand = cmd.is_idle() and margin_stand > C.DCM_MARGIN_STAND
-            should_step = (not cmd.is_idle()) or margin < -C.DCM_MARGIN_WALK
+            should_step = (not cmd.is_idle()) or margin_stand < C.DCM_MARGIN_STEP
 
             planning_legs = gait.swing_legs if gait.swing_legs else gait.next_swing_legs
             u0 = sim.feet[contact, :2].mean(axis=0) if contact.any() else sim.p[:2]
             u, T, info = planner.solve(sim.p[:2], sim.v[:2], u0, yaw, cmd,
                                        planning_legs,
-                                       gait.t_phase if gait.swing_legs else 0.0)
+                                       gait.t_phase if gait.swing_legs else 0.0,
+                                       gait.time_to_touchdown(),
+                                       wz_meas=sim.w[2])
             targets = planner.split_virtual_foot(u, yaw, planning_legs,
-                                                 height=terrain_z)
+                                                 height=terrain_z, wz=cmd.wz,
+                                                 t_touchdown=gait.time_to_touchdown())
 
             if gait.can_retime() and info["ok"]:
                 gait.set_duration(T)
@@ -211,6 +215,34 @@ def main():
     _report("walk then stop", log, steps, alive)
     tail = np.array(log["phase"])[-30:]
     print(f"  last 0.6 s phases: {np.unique(tail)}  (0 = STAND)")
+
+    # 4. shove while walking -- the case the timing QP exists for.  Foothold
+    #    adjustment handles small disturbances alone; only once it saturates
+    #    against leg reach does retiming carry any of the load, so this is the
+    #    only test where the step duration should visibly move.
+    def shove(t, c):
+        c.vx = 0.0 if t < 0.5 else 0.30
+        return c
+    log, steps, alive = run(6.0, shove, push=(3.0, [0.0, 0.55]))
+    _report("shove: +0.55 m/s lateral at t=3 s", log, steps, alive)
+
+    # 5. shove while STANDING -- the report from the robot was that the leg only
+    #    moved at the last moment.  What matters is not whether it survives but
+    #    how far the DCM was allowed to travel before a foot left the ground.
+    def standing(t, c):
+        return C.CommandInput()
+    for mag in (0.20, 0.35, 0.50):
+        log, steps, alive = run(4.0, standing, verbose=False,
+                                push=(1.5, [0.0, mag]))
+        ph = np.array(log["phase"]); ts = np.array(log["t"])
+        moved = np.flatnonzero((ph != int(Phase.STAND)) & (ts >= 1.5))
+        react = f"{ts[moved[0]] - 1.5:.3f} s" if moved.size else "never stepped"
+        v = np.array(log["v"]); p = np.array(log["p"])
+        print(f"\n=== standing, shoved {mag:.2f} m/s sideways ===")
+        print(f"  survived      : {alive}")
+        print(f"  foot lifted   : {react}")
+        print(f"  peak |v_y|    : {np.abs(v[:, 1]).max():.3f} m/s")
+        print(f"  lateral travel: {abs(p[-1, 1] - p[0, 1]):.3f} m")
 
     print("\nAll checks completed.")
 

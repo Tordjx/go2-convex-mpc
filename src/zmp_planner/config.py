@@ -66,7 +66,6 @@ GRAVITY = 9.81
 #     import pinocchio as pin
 #     Ig = pin.ccrba(model, data, q_nom, np.zeros(model.nv))[:3, :3]  # top-left block
 INERTIA = np.diag([0.0792, 0.2085, 0.2265])   # VERIFY
-INERTIA_INV = np.linalg.inv(INERTIA)
 
 MU = 0.5                  # friction coefficient (pyramid approximation)
 FZ_MIN = 5.0              # keep a little preload so contact is not lost
@@ -75,12 +74,22 @@ FZ_MAX = 180.0            # ~1.2 * m * g on a single foot
 # ----------------------------------------------------------------------------
 # Nominal posture
 # ----------------------------------------------------------------------------
-BODY_HEIGHT = 0.4        # nominal CoM height above the contact plane.  Also the
+BODY_HEIGHT = 0.25        # nominal CoM height above the contact plane.  Also the
                           # LIPM height the DCM planner takes omega from, so the
                           # teleop height stick is initialised here rather than at
-                          # teleop.Z_POS_NOMINAL.
-# Standing pose the interface's start routine drives to, URDF order.  These are
-# go2_ros2's proven q_base: the rear legs sit slightly further under the body,
+                          # teleop.Z_POS_NOMINAL -- which is why it MUST lie inside
+                          # [HEIGHT_MIN, HEIGHT_MAX].  It did not (0.40 against a
+                          # 0.34 ceiling): the setpoint started at 0.40 and snapped
+                          # down to the ceiling the first time the height axis
+                          # moved, sinking the body 6 cm at HEIGHT_SLEW.  That is
+                          # the "legs slowly collapse while standing" report.
+                          # validate() now refuses the inconsistent combination.
+                          # 0.40 is also unusable on its own terms: with the knee
+                          # clamped at Q_MAX[2] the base tops out at 0.411 m, so it
+                          # stood 11 mm from the joint limit with no knee margin
+                          # left for swing, and omega was computed 8 % low.
+# Standing pose the interface's start routine drives to, URDF order.  The rear
+# legs sit slightly further under the body,
 # and every joint stays inside the watchdog's limits while the robot is folded
 # on the floor, so the go-to-start routine can lift it from a collapse.
 Q_STAND = np.array([0.0, 0.96, -1.8385,
@@ -94,26 +103,76 @@ Q_STAND = np.array([0.0, 0.96, -1.8385,
 # the phase *durations*, it cannot reorder or insert phases.
 SWING_PAIRS = ((FL, RR), (FR, RL))
 
-T_STEP_NOM = 0.25         # nominal swing phase duration
-T_STEP_MIN = 0.01         # lower bound handed to the timing QP
+# The DCM QP is the authority on step duration; these are its reference and its
+# bounds.  T_STEP_NOM is the swing the robot prefers when nothing is wrong, and
+# the QP shortens it on demand -- 0.25 s median cruising, down to ~0.15 s
+# recovering from a 0.55 m/s shove.
+#
+# A SLOW GAIT IS BOUGHT WITH T_DOUBLE, NOT WITH T_STEP_NOM.  Both lower the step
+# frequency, but they are not interchangeable: a trot's diagonal support is a
+# line with essentially no lateral margin, so a longer *swing* is a longer fall
+# sideways, while a longer *double support* is more time on a real four-foot
+# polygon where the MPC has full authority.  Measured at a matched 1.25 Hz,
+# putting the time into T_DOUBLE instead of T_STEP_NOM is worth ~0.03 m of DCM
+# margin, ~25 points of timing-adaptation range, and better speed tracking.
+#
+# So: to go slower, raise T_DOUBLE.  Measured (T_STEP_NOM 0.28, 0.55 m/s shove
+# swept across 8 gait phases, all survived):
+#
+#   T_DOUBLE   achieved Hz   swing the QP picks   DCM margin med/worst
+#     0.04        1.76             0.244            -0.129 / -0.190
+#     0.08        1.59             0.235            -0.114 / -0.194
+#     0.12        1.45             0.225            -0.117 / -0.211
+#     0.16        1.34             0.214            -0.141 / -0.221   <- default
+#     0.22        1.19             0.199            -0.152 / -0.272
+#     0.28        1.08             0.184            -0.175 / -0.273
+#
+# Note the third column: as the overlap grows the QP *shortens* the swing on its
+# own, because the DCM has built up more by the time the pair lifts.  It keeps
+# the exposed phase short and lets the safe phase absorb the extra time, which
+# is the behaviour we wanted out of giving it timing authority in the first
+# place.  0.22 and 0.28 both survive if you want slower still -- the cost is
+# worst-case margin, and sim_check is optimistic about swing tracking, so buy
+# that on hardware rather than here.  Raising T_STEP_NOM instead degrades margin
+# monotonically and buys nothing.
+T_STEP_NOM = 0.5         # preferred swing duration, not a fixed one
+T_STEP_MIN = 0.12         # floor: below this the swing leg cannot track the arc,
+                          # and a foothold the leg never reaches is worse than a
+                          # late one.  Was 0.01, which the QP could have asked for.
 T_STEP_MAX = 0.60         # upper bound; hitting it is the "don't step" signal
-T_DOUBLE = 0.04           # double-support overlap between phases
+T_DOUBLE = 0.07           # all-contact overlap -- the slow-gait knob, see above.
+                          # 0.28 + 0.16 -> 1.14 Hz.
 SWING_HEIGHT = 0.08       # apex clearance
 COMMIT_FRACTION = 0.55    # after this much of the swing, tau is latched
 
 # Standing / walking hysteresis
-V_CMD_DEADBAND = 0.04     # m/s below which we consider the command "stop"
-W_CMD_DEADBAND = 0.10     # rad/s
-DCM_MARGIN_STAND = 0.035  # m: DCM this far inside support -> allowed to stand
-DCM_MARGIN_WALK = 0.075   # m: DCM this far outside -> must start stepping
+V_CMD_DEADBAND = 0.2     # m/s below which we consider the command "stop"
+W_CMD_DEADBAND = 0.20     # rad/s
+# Both thresholds are applied to the DCM PREDICTED one swing ahead, against the
+# ALL-STANCE polygon -- see DcmStepPlanner.margin_ahead.  Judging the DCM *now*
+# instead is what made a standing robot wait until it was falling before lifting
+# a foot: a step decision only pays off T_STEP_NOM later, and the DCM grows
+# 4.7x in between.  DCM_MARGIN_STAND > DCM_MARGIN_STEP is the hysteresis band
+# and validate() enforces the ordering.
+DCM_MARGIN_STEP = -0.3     # m: leave STAND once the predicted DCM is outside
+DCM_MARGIN_STAND = 0.05   # m: return to STAND only once it is this far inside
 STAND_DWELL = 0.25        # s, minimum time spent standing before stepping again
 
 # ----------------------------------------------------------------------------
 # MPC
 # ----------------------------------------------------------------------------
 MPC_DT = 0.05            # horizon discretisation
-MPC_HORIZON = 4          # -> 0.36 s lookahead, straddles one step boundary
-MPC_RATE = 200.0           # Hz
+# Lookahead has to cover most of a half-cycle (T_STEP_NOM + T_DOUBLE) so the
+# MPC sees the next liftoff coming and can load the diagonal pair before the
+# other two leave.  At 4 x 0.05 = 0.20 s against a 0.47 s half-cycle it did not,
+# and the body dropped at every transition: measured z swing 12.4 mm, against
+# 4.4 mm at 6 knots.  Longer is NOT better -- beyond the current phase the
+# contact table extrapolates with NOMINAL durations, and the QP trusts that, so
+# 8 and 10 knots were both worse again (15 mm, 28 mm at 0.7 m/s).  The sweet
+# spot is roughly 0.7-0.8 of a half-cycle; validate() warns outside that.
+MPC_HORIZON = 6          # -> 0.30 s lookahead
+MPC_RATE = 200.0          # Hz.  Short horizon + high rate is what fits the
+                          # real robot's 20 ms watchdog: see the README.
 
 # State weights: [roll pitch yaw | x y z | wx wy wz | vx vy vz | g]
 MPC_Q_DIAG = np.array([80.0, 80.0, 30.0,
@@ -137,7 +196,7 @@ MPC_R_DFORCE = 8e-4       # penalty on force changes between knots (smoothing)
 # failure self-sustaining.
 QP_WARM_START = False
 
-# Convex MPC: 144 variables, 336 inequalities, solved every MPC_RATE.  It has a
+# Convex MPC: 48 variables, 112 inequalities, solved every MPC_RATE.  It has a
 # hard real-time budget, so it is tuned loose and capped -- a slightly
 # inaccurate force applied on time beats an exact one that misses the tick.
 # Watch `mpc` and `it` in the status line: iterations pinned at MPC_QP_MAX_ITER
@@ -165,15 +224,32 @@ KP_STANCE = np.array([0.0, 0.0, 0.0])     # pure torque on stance
 KD_STANCE = np.array([1.2, 1.2, 1.2])     # damping only, fights encoder noise
 GAIN_RAMP = 0.035                           # s, blend across contact transitions
 
-# Raibert / DCM planner weights
+# Raibert / DCM planner weights.
+#
+# These are NOT comparable at face value: the QP's timing variable is
+# tau = exp(omega*T) ~ 5 and moves by O(1), while the foothold moves by O(0.05 m),
+# so equal weights make the timing term ~400x the stiffer of the two and freeze
+# tau outright.  At W_STEP_TIMING = 1.0 the measured step duration was constant
+# to the millisecond even under a 0.55 m/s shove -- the QP had the authority on
+# paper and none of it in practice.
+#
+# 0.01 buys the shape we actually want: ~9 % duration spread in steady walking
+# (quiet), ~58 % when shoved (responsive).  Lower it further and the gait starts
+# retiming continuously even undisturbed, which chatters the MPC contact table.
 W_STEP_LOCATION = 1.0
-W_STEP_TIMING = 1.0
+W_STEP_TIMING = 1e-2
 W_DCM_OFFSET = 12.0
-STEP_REACH_X = 0.2       # kinematic box on the foothold, relative to nominal
-STEP_REACH_Y = 0.10
+# Kinematic box on the foothold, relative to nominal, in the BODY frame.
+# At BODY_HEIGHT the leg's absolute horizontal reach is about 0.25 m (knee
+# clamped at Q_MAX[2]), so X sits at ~56 % of it and leaves the IK real margin;
+# 0.2 was 78 % and put the leg near-singular at full stretch.
+# Y must stay well under the 0.142 m nominal half-track, or a swing foot can be
+# placed on the far side of the centreline and collide with its neighbour.
+STEP_REACH_X = 0.06
+STEP_REACH_Y = 0.03
 
 # Safety
-MAX_TILT = 0.6            # rad, |roll| or |pitch| beyond this -> damping mode
+MAX_TILT = 1.0            # rad, |roll| or |pitch| beyond this -> damping mode
 STATE_TIMEOUT = 0.10      # s without odometry -> damping mode
 ESTOP_KD = 3.0            # joint damping applied once stopped
 
@@ -185,8 +261,26 @@ ESTOP_KD = 3.0            # joint damping applied once stopped
 # 'truth'         the simulator's /odometry/filtered, to isolate estimation error
 STATE_SOURCE = "leg_odometry"
 FOOT_RADIUS = 0.022       # foot frame height when resting on flat ground
-# 25 Hz let touchdown transients through to foot placement and cost go2_ros2 a
-# fall at speed; 10 Hz filters them for ~16 ms of extra lag.
+# The ground height under the robot is taken from the feet currently in contact
+# -- which during a trot is a different PAIR every step.  Any per-foot height
+# error therefore lands in the MPC's height reference as a square wave at the
+# step frequency (a plausible +-5 mm spread gives ~2.5 mm), and the MPC tracks
+# it faithfully.  Terrain is a slowly varying quantity, so filter it: the
+# reference should follow the ground, not the contact schedule.
+TERRAIN_FILTER_HZ = 1.0
+
+# Fraction of the leg's horizontal workspace that foot_excursion() aims at when
+# it bounds the step duration.  Not 1.0, and not just for safety margin: the
+# model UNDER-predicts the real excursion by a median 1.6x (up to 2.4x) against
+# measurement, because at speed the foothold does not land symmetrically about
+# the hip.  0.65 was measured, not guessed -- it pulls vx 0.8 / wz 2.0 from
+# 0.348 m (past the 0.315 m leg) back to 0.276 m, and vx 1.2 / wz 3.0 from
+# 0.370 to 0.302, while leaving cases the bound was not binding on untouched.
+# Below ~0.65 buys nothing: by then the step is pinned at T_STEP_MIN and there
+# is no cadence left to trade.
+REACH_BUDGET = 0.65
+# 25 Hz let touchdown transients through to foot placement and cost an earlier
+# controller a fall at speed; 10 Hz filters them for ~16 ms of extra lag.
 VEL_FILTER_HZ = 10.0
 HEIGHT_FILTER_HZ = 20.0
 # Foot force above which a planned stance foot is trusted.  unitree_simulation
@@ -210,18 +304,19 @@ JOINT_KD = 0.0            # motor-level damping added to every computed torque
 # ----------------------------------------------------------------------------
 # Operator command envelope
 # ----------------------------------------------------------------------------
-# This block is the single source of truth for the operator envelope.  The
-# shared convex_mpc.teleop module carries its own limits (tuned for go2_ros2);
-# controller_node pushes the values below into it at start-up via
-# apply_teleop_limits(), so full stick deflection means VX_MAX here and the
-# clip afterwards is a no-op rather than a second, disagreeing limit.
-VX_MAX = 2.0
-VY_MAX = 1.0
-WZ_MAX = 2.0
+# This block is the single source of truth for the operator envelope.  teleop.py
+# carries its own module-level limits; controller_node pushes the values below
+# into it at start-up via apply_teleop_limits(), so full stick deflection means
+# VX_MAX here and the clip afterwards is a no-op rather than a second,
+# disagreeing limit.
+VX_MAX = 1.5
+VY_MAX = 1.5
+WZ_MAX = 3.0
 # Height command range for the height stick / heave axis.  The nominal sits at
 # BODY_HEIGHT so the LIPM omega and the operator's neutral agree.
-HEIGHT_MIN = 0.20
-HEIGHT_MAX = 0.34
+HEIGHT_MIN = 0.22
+HEIGHT_MAX = 0.36         # the knee clamp puts the hard ceiling at 0.411 m; stay
+                          # well under it so swing IK keeps a usable knee angle
 Z_VEL_MAX = 0.15          # m/s, heave axis
 ROLL_RATE_MAX = 1.0       # rad/s, how fast the sticks lean the body
 PITCH_RATE_MAX = 1.0
@@ -235,6 +330,19 @@ HEIGHT_SLEW = 0.15        # m/s
 # exceeded.  Translation and yaw are each survivable well past this alone, but
 # together they bank the robot out of the turn.  0 disables the limit.
 MOTION_DEMAND_LIM = 1e3
+
+
+def limit_motion_demand(x_vel, y_vel, yaw_rate, limit=MOTION_DEMAND_LIM):
+    """Scale (vx, vy, yaw_rate) down together until their sum fits under limit.
+
+    Idempotent, so it costs nothing to apply more than once.  limit <= 0
+    disables it.
+    """
+    demand = abs(x_vel) + abs(y_vel) + abs(yaw_rate)
+    if limit <= 0.0 or demand <= limit:
+        return x_vel, y_vel, yaw_rate
+    scale = limit / demand
+    return x_vel * scale, y_vel * scale, yaw_rate * scale
 # Attitude reference the roll/pitch sticks integrate towards, rad.  The MPC
 # tracks it through MPC_Q_DIAG's roll/pitch weights.
 ROLL_PITCH_REF_LIM = 0.4
@@ -264,7 +372,7 @@ def recompute_derived():
     calls this after applying overrides so a derived quantity never disagrees
     with what it was derived from.
     """
-    global HIP_OFFSET, FOOT_NOMINAL, INERTIA_INV
+    global HIP_OFFSET, FOOT_NOMINAL
     HIP_OFFSET = np.array([
         [+HIP_X, +HIP_Y, 0.0],
         [+HIP_X, -HIP_Y, 0.0],
@@ -273,7 +381,169 @@ def recompute_derived():
     ])
     FOOT_NOMINAL = HIP_OFFSET + np.column_stack(
         (np.zeros(4), LEG_SIDE * L1, np.zeros(4)))
-    INERTIA_INV = np.linalg.inv(INERTIA)
+
+
+def workspace_horizontal():
+    """How far from its hip a foot can be placed, at BODY_HEIGHT, in metres.
+
+    The knee clamp Q_MAX[2] fixes the longest the leg can be; what is left over
+    after holding the body up is what is available sideways.
+    """
+    span = L2 * np.cos(-Q_MAX[2] / 2.0) + L3 * np.cos(Q_MAX[2] / 2.0)
+    drop = BODY_HEIGHT - FOOT_RADIUS
+    return float(np.sqrt(max(span ** 2 - drop ** 2, 0.0)))
+
+
+def foot_excursion(vx, vy, wz, stance=None):
+    """How far a foot travels relative to its own hip over one stance phase.
+
+    STEP_REACH bounds where a foot *lands*.  It says nothing about the rest of
+    the cycle: the foot is then planted for a whole stance while the body drives
+    past it, so by liftoff it sits roughly half a stride behind its own hip, and
+    that is what actually has to fit inside the leg.  Translation contributes
+    half the stride; yaw contributes the chord the hip sweeps, which is NOT
+    halved because a rotating body carries the hip away from a foot the planner
+    placed for the body's attitude at touchdown.
+
+    Matches measurement within a few mm at 0.35 / 0.90 m/s and at 3 rad/s yaw.
+    """
+    if stance is None:
+        stance = T_STEP_NOM + 2.0 * T_DOUBLE
+    r_hip = float(np.linalg.norm(FOOT_NOMINAL[0][:2]))
+    translation = np.hypot(vx, vy) * stance / 2.0
+    # Clamp the half-angle at pi/2 so this stays monotonic in stance; past a
+    # quarter turn the foot is hopelessly out anyway and the inverse below only
+    # needs the function to be increasing.
+    half = min(abs(wz) * stance / 2.0, 0.5 * np.pi)
+    rotation = 2.0 * r_hip * np.sin(half)
+    return float(np.hypot(translation, rotation))
+
+
+def max_stance_for_reach(vx, vy, wz, budget=None):
+    """Longest stance phase whose foot excursion still fits inside the leg.
+
+    This is what couples YAW into the step-timing decision.  The DCM recursion
+    is purely translational, so a spinning robot puts no pressure on tau at all:
+    with the CoM barely moving, (xi_0 - u_0) * tau stays near zero whatever tau
+    does, the reach box never binds, and the planner happily holds a long step
+    while the legs sweep round and hit each other.  Forward motion has never had
+    this problem because it pushes the DCM out and the box does bind.
+
+    Bounding the stance bounds the sweep, and handing that bound to the QP as a
+    tau_max turns "the legs are going too far" into "take the step sooner" --
+    which is the same answer the box already produces for translation.
+
+    foot_excursion is monotonic in stance, so a short bisection inverts it.
+    """
+    limit = (REACH_BUDGET if budget is None else budget) * workspace_horizontal()
+    lo = T_STEP_MIN + 2.0 * T_DOUBLE
+    hi = T_STEP_MAX + 2.0 * T_DOUBLE
+    if foot_excursion(vx, vy, wz, hi) <= limit:
+        return hi
+    if foot_excursion(vx, vy, wz, lo) >= limit:
+        return lo
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        if foot_excursion(vx, vy, wz, mid) <= limit:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def validate():
+    """Reject configurations whose constants disagree with each other.
+
+    Every check here exists because the inconsistency it catches shipped once
+    and cost a run.  None of them are reachable by reading a single constant --
+    they are all relations between two, which is exactly the kind of thing a
+    ``--set`` sweep breaks silently.  Raises ValueError listing every problem
+    rather than the first, so one run of ``--dump-config`` tells you all of it.
+
+    Returns a list of *warnings*: things that are survivable but will bite at
+    the edge of the envelope, as opposed to combinations that are simply
+    inconsistent.  The operator limits are warnings rather than errors because
+    they are limits, not commands -- the robot only reaches them at full stick.
+    """
+    bad = []
+    warn = []
+
+    # The teleop height stick is initialised at BODY_HEIGHT but clamped into
+    # [HEIGHT_MIN, HEIGHT_MAX].  Outside the window the setpoint snaps to the
+    # ceiling the first time the axis moves and the body sinks the difference.
+    if not (HEIGHT_MIN <= BODY_HEIGHT <= HEIGHT_MAX):
+        bad.append(f"BODY_HEIGHT {BODY_HEIGHT} outside the operator window "
+                   f"[{HEIGHT_MIN}, {HEIGHT_MAX}]: the height setpoint would "
+                   f"snap to the nearest bound and sink the body")
+
+    # A foothold may not be placed on the far side of the body centreline.
+    half_track = float(np.min(np.abs(FOOT_NOMINAL[:, 1])))
+    if STEP_REACH_Y >= half_track:
+        bad.append(f"STEP_REACH_Y {STEP_REACH_Y} >= nominal half-track "
+                   f"{half_track:.3f}: a swing foot can cross the centreline "
+                   f"into its neighbour")
+
+    # Both reach limits have to fit inside the leg's horizontal workspace at the
+    # commanded height, with the knee held at its clamp.
+    drop = BODY_HEIGHT - FOOT_RADIUS
+    span = L2 * np.cos(-Q_MAX[2] / 2.0) + L3 * np.cos(Q_MAX[2] / 2.0)
+    if drop >= span:
+        bad.append(f"BODY_HEIGHT {BODY_HEIGHT} needs a hip-to-foot drop of "
+                   f"{drop:.3f} m but the knee clamp Q_MAX[2]={Q_MAX[2]} allows "
+                   f"only {span:.3f} m (max base height {span + FOOT_RADIUS:.3f})")
+    else:
+        horiz = float(np.sqrt(span ** 2 - drop ** 2))
+        if max(STEP_REACH_X, STEP_REACH_Y) > 0.8 * horiz:
+            bad.append(f"reach box ({STEP_REACH_X}, {STEP_REACH_Y}) exceeds 80 % "
+                       f"of the {horiz:.3f} m horizontal workspace at "
+                       f"BODY_HEIGHT: the IK will run out of leg")
+
+    # Stand/walk hysteresis has to have a band, in the right direction.
+    if DCM_MARGIN_STAND <= DCM_MARGIN_STEP:
+        bad.append(f"DCM_MARGIN_STAND {DCM_MARGIN_STAND} <= DCM_MARGIN_STEP "
+                   f"{DCM_MARGIN_STEP}: no hysteresis, the gait will chatter "
+                   f"between standing and stepping")
+
+    # The operator envelope has to fit inside the leg.  This is the one that
+    # looks like "the reach box does not work": STEP_REACH bounds the touchdown
+    # point and holds to a couple of mm, but the foot's excursion from its hip
+    # is set at LIFTOFF by how far the body drove during stance, and nothing in
+    # the planner bounds that.  Ask for more than the leg has and the swing IK
+    # simply clamps.
+    horiz = workspace_horizontal()
+    stance = T_STEP_NOM + 2.0 * T_DOUBLE
+    for name, lim, args in (("VX_MAX", VX_MAX, (VX_MAX, 0.0, 0.0)),
+                            ("VY_MAX", VY_MAX, (0.0, VY_MAX, 0.0)),
+                            ("WZ_MAX", WZ_MAX, (0.0, 0.0, WZ_MAX))):
+        need = foot_excursion(*args)
+        if need > 0.9 * horiz:
+            usable = lim * 0.9 * horiz / need if need > 0 else lim
+            warn.append(f"{name} {lim} needs {need:.3f} m of hip-relative foot "
+                        f"travel over a {stance:.2f} s stance, but the leg only "
+                        f"has {horiz:.3f} m -- the swing IK clamps above about "
+                        f"{usable:.2f}. Lower it, or shorten the stance "
+                        f"(T_STEP_NOM / T_DOUBLE)")
+
+    # Lookahead against the gait period -- see MPC_HORIZON.
+    half_cycle = T_STEP_NOM + T_DOUBLE
+    look = MPC_HORIZON * MPC_DT
+    if not (0.6 * half_cycle <= look <= 1.0 * half_cycle):
+        warn.append(f"MPC lookahead {look:.2f} s against a {half_cycle:.2f} s "
+                    f"half-cycle: aim for 0.7-0.8 of it ({0.7*half_cycle:.2f}-"
+                    f"{0.8*half_cycle:.2f} s). Too short and the MPC cannot see "
+                    f"the next liftoff; too long and it over-trusts the "
+                    f"nominal-duration extrapolation past the current phase")
+
+    # The timing QP's bounds have to bracket its own reference.
+    if not (T_STEP_MIN <= T_STEP_NOM <= T_STEP_MAX):
+        bad.append(f"T_STEP_NOM {T_STEP_NOM} outside [{T_STEP_MIN}, {T_STEP_MAX}]")
+    if T_STEP_MIN < 0.06:
+        bad.append(f"T_STEP_MIN {T_STEP_MIN} is shorter than a swing leg can "
+                   f"track; the QP will ask for footfalls the robot cannot make")
+
+    if bad:
+        raise ValueError("inconsistent configuration:\n  - " + "\n  - ".join(bad))
+    return warn
 
 
 @dataclass

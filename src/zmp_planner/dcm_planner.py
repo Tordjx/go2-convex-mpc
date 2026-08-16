@@ -68,7 +68,7 @@ class DcmStepPlanner:
 
     # ------------------------------------------------------------------
     def solve(self, p_com_xy, v_com_xy, u_0, yaw, cmd, swing_legs,
-              t_elapsed=0.0):
+              t_elapsed=0.0, t_touchdown=None, wz_meas=None):
         """Returns (u, T_total, info).
 
         p_com_xy : CoM position, world, xy
@@ -89,10 +89,37 @@ class DcmStepPlanner:
         omega = self.omega
         xi_0 = self.dcm(p_com_xy, v_com_xy)
 
+        # Two different times, and conflating them is a bug worth naming.
+        #
+        # t_left_nom is the duration we would LIKE this step to have left, and
+        # it is the right thing to pull tau towards -- it is the reference.
+        #
+        # t_td is how long until the foot ACTUALLY lands.  Everything predicting
+        # where the hip will be by then must use it.  They were the same
+        # quantity back when timing never moved; now that the QP retimes hard,
+        # anchoring the reach box on t_left_nom placed the box around a point
+        # the robot never reaches, and the foot landed v*(t_left_nom - T) past
+        # it.  Measured with a 2 cm box at 0.9 m/s: touchdowns 7.3 cm out.
         t_left_nom = max(C.T_STEP_NOM - t_elapsed, 0.03)
+        # No floor on t_td: it legitimately goes to zero as the foot lands, and
+        # flooring it at 10 ms predicts the hip 10 ms further down the track than
+        # it will be, biasing the whole box forward by v*(floor - t_left) right
+        # when the box matters most.  Only cosh/sinh and a multiply use it.
+        t_td = t_left_nom if t_touchdown is None else max(float(t_touchdown), 0.0)
         tau_nom = np.exp(omega * t_left_nom)
         tau_min = np.exp(omega * max(C.T_STEP_MIN - t_elapsed, 0.02))
-        tau_max = np.exp(omega * max(C.T_STEP_MAX - t_elapsed, 0.05))
+        # Upper bound on the step from LEG REACH, not just from T_STEP_MAX.
+        # Translation already reaches tau through the reach box; yaw cannot,
+        # because the DCM recursion has no notion of it.  This closes that gap:
+        # the faster the body spins, the shorter the longest step whose stance
+        # sweep still fits the leg, and the QP is simply told so.
+        # Measured yaw rate, not just the commanded one: the legs follow the
+        # body, and the body overshoots the command.  Taking the larger of the
+        # two keeps the bound honest whichever is leading.
+        wz_eff = abs(cmd.wz) if wz_meas is None else max(abs(cmd.wz), abs(wz_meas))
+        stance_ok = C.max_stance_for_reach(v_com_xy[0], v_com_xy[1], wz_eff)
+        t_step_max = min(C.T_STEP_MAX, stance_ok - 2.0 * C.T_DOUBLE)
+        tau_max = np.exp(omega * max(t_step_max - t_elapsed, 0.05))
 
         # --- nominal quantities -------------------------------------------
         v_world = rot_z(yaw)[:2, :2] @ np.array([cmd.vx, cmd.vy])
@@ -108,7 +135,7 @@ class DcmStepPlanner:
         # would like to step if the robot were already at the commanded speed.
         foot_mid = np.mean([C.FOOT_NOMINAL[l][:2] for l in swing_legs], axis=0)
         Rz2 = rot_z(yaw)[:2, :2]
-        u_nom = p_com_xy + v_world * t_left_nom + Rz2 @ foot_mid
+        u_nom = p_com_xy + v_world * t_td + Rz2 @ foot_mid
 
         # ...and the reach anchor is built from the MEASURED velocity: where the
         # hips will actually be at touchdown, at the speed the robot is really
@@ -119,7 +146,21 @@ class DcmStepPlanner:
         # further and widened the gap again.  Separating the two makes the box a
         # statement about the leg (0.16 m from the hip, whatever the command is
         # doing) rather than about the operator's intention.
-        u_reach = p_com_xy + v_com_xy * t_left_nom + Rz2 @ foot_mid
+        # Predict the CoM with the LIPM, not with p + v*t.  The rest of this
+        # file models the CoM as an inverted pendulum accelerating away from
+        # u_0; extrapolating it linearly here contradicts that, and the error is
+        # one-sided (the pendulum always runs further than the straight line),
+        # so the box ends up centred short of the hip and every touchdown lands
+        # slightly outside it.  Same closed form the DCM recursion comes from:
+        #
+        #   x(t) = u_0 + (x_0 - u_0) cosh(w t) + (v_0 / w) sinh(w t)
+        #
+        # Support is u_0 for the whole prediction because we only predict up to
+        # touchdown, which is precisely when it changes.
+        wt = omega * t_td
+        p_com_td = (u_0 + (p_com_xy - u_0) * np.cosh(wt)
+                    + v_com_xy * np.sinh(wt) / omega)
+        u_reach = p_com_td + Rz2 @ foot_mid
 
         # --- QP ------------------------------------------------------------
         H = np.diag([C.W_STEP_LOCATION, C.W_STEP_LOCATION,
@@ -140,12 +181,26 @@ class DcmStepPlanner:
         ])
         b_eq = u_0.copy()
 
-        # kinematic reach box, centred on the hips at touchdown. b is free.
-        lb = np.array([u_reach[0] - C.STEP_REACH_X, u_reach[1] - C.STEP_REACH_Y,
+        # Kinematic reach box, centred on the hips at touchdown.  b is free.
+        #
+        # The box has to be expressed in the BODY frame: it is a statement about
+        # the leg, and the leg does not know which way north is.  Bounding u's
+        # *world* components instead lets a yawed robot trade longitudinal reach
+        # for lateral reach -- at yaw 45 deg a purely forward command leaks
+        # ~0.06 m sideways, and at yaw 90 deg the two limits swap outright, so
+        # STEP_REACH_X becomes 0.2 m of lateral travel.  That is past the
+        # 0.142 m half-track, i.e. the swing foot crosses the centreline into
+        # its neighbour and the legs collide.  Rotating the two constraint rows
+        # costs nothing and keeps the QP the same size.
+        reach_body = Rz2.T @ u_reach
+        lb = np.array([reach_body[0] - C.STEP_REACH_X,
+                       reach_body[1] - C.STEP_REACH_Y,
                        -1e3, -1e3, tau_min])
-        ub = np.array([u_reach[0] + C.STEP_REACH_X, u_reach[1] + C.STEP_REACH_Y,
+        ub = np.array([reach_body[0] + C.STEP_REACH_X,
+                       reach_body[1] + C.STEP_REACH_Y,
                        +1e3, +1e3, tau_max])
         Cmat = np.eye(5)
+        Cmat[:2, :2] = Rz2.T
 
         if not self._initialised:
             self.qp.settings.eps_abs = C.DCM_QP_EPS_ABS
@@ -173,18 +228,27 @@ class DcmStepPlanner:
             # fall back to the pure Raibert reference rather than dropping a leg
             return u_nom, C.T_STEP_NOM, {"ok": False, "tau": tau_nom}
 
-        u = z[:2]
         tau = float(np.clip(z[4], tau_min, tau_max))
         T = t_elapsed + np.log(tau) / omega      # total phase duration
+
+        # Re-impose the reach box on the solution.  tau was already clipped here
+        # and u was not, which left the one output that must never be trusted
+        # blindly -- the foothold -- riding on the solver converging.  An
+        # iterate that stops early sits outside the box, and the leg it belongs
+        # to finds that out by hitting its neighbour.  Clip in the body frame,
+        # the same frame the constraint rows are written in.
+        reach_lim = np.array([C.STEP_REACH_X, C.STEP_REACH_Y])
+        offset = np.clip(Rz2.T @ (z[:2] - u_reach), -reach_lim, reach_lim)
+        u = u_reach + Rz2 @ offset
 
         self.saturated_high = tau > 0.98 * tau_max
 
         # Sitting on the reach box is the signal that foothold adjustment has
         # run out of leg -- which is exactly when step-timing adaptation is
         # supposed to take over, so it is worth being able to see it.
-        offset = np.abs(u - u_reach)
-        self.reach_saturated = bool(offset[0] >= C.STEP_REACH_X - 1e-4
-                                    or offset[1] >= C.STEP_REACH_Y - 1e-4)
+        self.reach_saturated = bool(
+            abs(offset[0]) >= C.STEP_REACH_X - 1e-4
+            or abs(offset[1]) >= C.STEP_REACH_Y - 1e-4)
 
         info = {
             "ok": True,
@@ -196,13 +260,19 @@ class DcmStepPlanner:
         return u, T, info
 
     # ------------------------------------------------------------------
-    def split_virtual_foot(self, u, yaw, swing_legs, height=0.0):
+    def split_virtual_foot(self, u, yaw, swing_legs, height=0.0, wz=0.0,
+                           t_touchdown=0.0):
         """Turn the virtual foot into two real touchdown positions.
 
         Each foot of the pair keeps its nominal lateral/longitudinal offset
-        relative to the pair's hip midpoint, rotated into the world.
+        relative to the pair's hip midpoint, rotated into the world -- at the
+        yaw the body will HAVE when the foot lands, not the yaw it has now.
+        Those differ by wz * t_touchdown, which is 1.2 rad at 3 rad/s over a
+        0.4 s swing; placing the pair at the current yaw puts each foot most of
+        a hip-offset away from the hip it belongs to, and the leg spends the
+        swing chasing a target that is rotating out from under it.
         """
-        Rz = rot_z(yaw)[:2, :2]
+        Rz = rot_z(yaw + wz * t_touchdown)[:2, :2]
         foot_mid = np.mean([C.FOOT_NOMINAL[l][:2] for l in swing_legs], axis=0)
         out = {}
         for leg in swing_legs:
@@ -213,14 +283,45 @@ class DcmStepPlanner:
 
     # ------------------------------------------------------------------
     def dcm_margin(self, p_com_xy, v_com_xy, foot_xy, contact):
-        """Signed distance from the DCM to the support polygon boundary.
+        """Signed distance from the DCM *now* to the support polygon boundary.
 
-        Positive = inside.  Used for the stand/walk hysteresis.  With fewer
-        than three contacts the polygon degenerates to a segment and we return
-        the perpendicular distance to it (which is why a trot has essentially
-        no lateral margin).
+        Positive = inside.  With fewer than three contacts the polygon
+        degenerates to a segment and we return the perpendicular distance to it
+        (which is why a trot has essentially no lateral margin).
+        """
+        return self.margin_of(self.dcm(p_com_xy, v_com_xy), foot_xy, contact)
+
+    # ------------------------------------------------------------------
+    def margin_ahead(self, p_com_xy, v_com_xy, foot_xy, contact, t_lead):
+        """Margin of the DCM predicted ``t_lead`` ahead, support held fixed.
+
+        This is the quantity the stand/walk decision has to be made on, and the
+        distinction is not academic.  Deciding to step is not the same as having
+        a foot on the ground: the swing takes T_STEP_NOM, and over that the DCM
+        grows by exp(omega * t_lead) -- 4.7x at the nominal swing.  Judging the
+        *current* DCM against the polygon therefore lifts a foot only once the
+        robot is already past saving.  Measured on the old current-DCM test, a
+        standing robot did not step until its CoM was moving sideways at
+        1.20 m/s, by which point the DCM was 0.88 m outside the polygon one
+        swing later.  On the predicted DCM the same trigger fires at 0.17 m/s.
+
+        The support is held fixed on purpose: the question being asked is "if I
+        do nothing, will I still be recoverable when a foot could next be
+        down?", so the answer must not assume the step it is deciding whether
+        to take.
         """
         xi = self.dcm(p_com_xy, v_com_xy)
+        pts = foot_xy[contact]
+        if len(pts) == 0:
+            return -1.0
+        u_0 = pts.mean(axis=0)
+        xi_ahead = u_0 + (xi - u_0) * np.exp(self.omega * t_lead)
+        return self.margin_of(xi_ahead, foot_xy, contact)
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def margin_of(xi, foot_xy, contact):
+        """Signed distance from a DCM point to the support polygon boundary."""
         pts = foot_xy[contact]
         if len(pts) == 0:
             return -1.0

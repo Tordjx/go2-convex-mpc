@@ -15,9 +15,8 @@ import sys
 import numpy as np
 from rclpy.utilities import remove_ros_args
 
-from convex_mpc import teleop
-
 from . import config
+from . import teleop
 
 
 def _coerce(current, text):
@@ -60,6 +59,8 @@ def apply_overrides(overrides):
         except (TypeError, ValueError) as exc:
             raise ValueError(f"--set {key}: {exc}") from exc
     config.recompute_derived()
+    for message in config.validate():
+        print(f"warning: {message}", file=sys.stderr)
 
 
 def dump_config():
