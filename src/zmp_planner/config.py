@@ -199,6 +199,28 @@ MPC_Q_DIAG = np.array([80.0, 80.0, 30.0,
 MPC_R_FORCE = 2e-4        # force regularisation
 MPC_R_DFORCE = 8e-4       # penalty on force changes between knots (smoothing)
 
+# Offset-free term.  The MPC has no integral action -- it re-solves an open-loop
+# problem every tick -- so any CONSTANT model error becomes a CONSTANT tracking
+# offset that never washes out: a steady bank into the direction of travel, a
+# height that sits off the command.  ConvexMpc estimates the residual wrench the
+# model is missing (from its own one-step prediction error) and plans against it.
+# That single term absorbs a mass error, an inertia error, swing-leg reaction the
+# massless-leg SRBD cannot see, and an IMU tilt bias, without needing to know
+# which of them it is.
+#
+# FILTER_HZ is the only real knob and it wants to be SLOW: the residual it is
+# chasing is a bias, while the tick-to-tick prediction error is dominated by
+# touchdown impacts.  Too fast and the estimate chases impacts and fights the
+# gait; too slow and it does not converge within a run.  0.5 Hz is ~2 s to
+# settle, a few gait cycles.
+# The clamps are the safety net -- a runaway estimate is indistinguishable from
+# a real disturbance to the QP, which will happily lean the body to cancel it.
+# F_MAX 40 N is ~25 % of body weight, M_MAX 15 Nm is body weight on a 0.1 m arm.
+MPC_DIST_ENABLE = True
+MPC_DIST_FILTER_HZ = 0.5
+MPC_DIST_F_MAX = 40.0     # N, per body axis
+MPC_DIST_M_MAX = 15.0     # Nm, per body axis
+
 # ----------------------------------------------------------------------------
 # QP solver settings (proxsuite, both QPs)
 # ----------------------------------------------------------------------------
@@ -515,6 +537,11 @@ def validate():
                        f"BODY_HEIGHT: the IK will run out of leg")
 
     # Stand/walk hysteresis has to have a band, in the right direction.
+    if MPC_DIST_ENABLE and MPC_DIST_FILTER_HZ >= 0.5 * MPC_RATE:
+        bad.append(f"MPC_DIST_FILTER_HZ {MPC_DIST_FILTER_HZ} is at or past "
+                   f"Nyquist for MPC_RATE {MPC_RATE}: the residual estimate "
+                   f"will chase touchdown impacts instead of the bias it is "
+                   f"there to remove")
     if DCM_MARGIN_STAND <= DCM_MARGIN_STEP:
         bad.append(f"DCM_MARGIN_STAND {DCM_MARGIN_STAND} <= DCM_MARGIN_STEP "
                    f"{DCM_MARGIN_STEP}: no hysteresis, the gait will chatter "

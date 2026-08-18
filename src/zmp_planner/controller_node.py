@@ -655,6 +655,7 @@ class Go2Locomotion(Node):
             # Drop the force warm start too, or the first solve of the new run
             # is pulled towards whatever the last one collapsed into.
             self.mpc.u_prev = np.zeros(12)
+            self.mpc.reset_disturbance()
             self.have_state = False
             self.want_stand = True
         self.walking = False
@@ -758,7 +759,9 @@ class Go2Locomotion(Node):
               f"fail {self.mpc_fail:d}) | "
               f"gap {self.gap_ms_max:5.1f}/{self.busy_ms_max:4.1f} ms | "
               f"margin {self.margin:+.3f} | step {self.gait.t_duration:.3f} s | "
-              f"tau {tau:5.1f} Nm | {self.teleop_cmd.status()}   ",
+              f"tau {tau:5.1f} Nm | "
+              f"d ({self.mpc.d_body[2]:+5.1f} N,{self.mpc.d_body[4]:+5.1f} Nm) | "
+              f"{self.teleop_cmd.status()}   ",
               end="", flush=True)
         self.gap_ms_max = self.busy_ms_max = 0.0
 

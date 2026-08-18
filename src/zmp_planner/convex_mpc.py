@@ -37,6 +37,14 @@ NX = 13
 NU = 12
 
 
+def _alpha(cutoff_hz, dt):
+    """First-order low-pass coefficient for a sample period dt."""
+    if cutoff_hz <= 0.0:
+        return 1.0
+    tau = 1.0 / (2.0 * np.pi * cutoff_hz)
+    return float(dt / (tau + dt))
+
+
 def skew(v):
     return np.array([[0.0, -v[2], v[1]],
                      [v[2], 0.0, -v[0]],
@@ -55,6 +63,21 @@ class ConvexMpc:
 
         self.L = np.tile(C.MPC_Q_DIAG, horizon)         # state weights
         self.u_prev = np.zeros(NU)
+
+        # Offset-free term.  A plain convex MPC has no integral action: it solves
+        # a fresh open-loop problem every tick, so a CONSTANT model error is
+        # answered with a constant tracking offset and the QP re-predicts, every
+        # tick, that it is about to level out.  That is the mechanism behind a
+        # steady bank into the direction of travel and a height that sits off the
+        # command.  d_body is an estimated residual wrench that enters the
+        # prediction as a known disturbance, so the QP plans against the plant it
+        # actually has.  Body frame, not world: it comes from body-fixed physics
+        # (leg reaction the SRBD cannot see, a CoM offset, a mass error), so it
+        # has to yaw with the robot.
+        self.d_body = np.zeros(6)       # [fx, fy, fz, mx, my, mz], body frame
+        self._pred = None               # last tick's one-step state prediction
+        self._pred_ok = False
+        self._first = None              # (Ad, Bd, cd) at knot 0 of the last solve
         self.iterations = 0
         self.status = ""
 
@@ -89,7 +112,10 @@ class ConvexMpc:
 
     # ------------------------------------------------------------------
     def _dynamics(self, yaw, r_feet):
-        """Discrete A, B at one knot. r_feet: (4,3) foot positions - CoM."""
+        """Discrete A, B and disturbance offset at one knot.
+
+        r_feet: (4,3) foot positions - CoM.
+        """
         Rz = rot_z(yaw)
         Ig = Rz @ C.INERTIA @ Rz.T
         Ig_inv = np.linalg.inv(Ig)
@@ -107,24 +133,40 @@ class ConvexMpc:
         # second-order ZOH: enough at dt = 30 ms, and it matters for the
         # rotational block where Ac is not nilpotent-small
         Ad = np.eye(NX) + Ac * self.dt + 0.5 * (Ac @ Ac) * self.dt ** 2
-        Bd = (np.eye(NX) * self.dt + 0.5 * Ac * self.dt ** 2) @ Bc
-        return Ad, Bd
+        # Bc and the disturbance share the same discretising premultiplier.
+        M = np.eye(NX) * self.dt + 0.5 * Ac * self.dt ** 2
+        Bd = M @ Bc
+
+        cc = np.zeros(NX)
+        if C.MPC_DIST_ENABLE:
+            cc[6:9] = Ig_inv @ (Rz @ self.d_body[3:6])
+            cc[9:12] = (Rz @ self.d_body[0:3]) / C.MASS
+        return Ad, Bd, M @ cc
 
     # ------------------------------------------------------------------
     def _condense(self, x0, yaw_traj, r_traj):
-        """Build X = Aqp x0 + Bqp U for a time-varying system."""
+        """Build X = Aqp x0 + Bqp U + Dqp for a time-varying system.
+
+        Dqp is the disturbance propagated through the horizon; it is zero when
+        the offset-free term is disabled, and the problem is then exactly the
+        one the paper describes.
+        """
         N = self.N
         Aqp = np.zeros((NX * N, NX))
         Bqp = np.zeros((NX * N, NU * N))
+        Dqp = np.zeros(NX * N)
 
-        Ad_list, Bd_list = [], []
+        Ad_list, Bd_list, cd_list = [], [], []
         for k in range(N):
-            Ad, Bd = self._dynamics(yaw_traj[k], r_traj[k])
+            Ad, Bd, cd = self._dynamics(yaw_traj[k], r_traj[k])
             Ad_list.append(Ad)
             Bd_list.append(Bd)
+            cd_list.append(cd)
+        self._first = (Ad_list[0], Bd_list[0], cd_list[0])
 
         # forward recursion
         prev_A = np.eye(NX)
+        prev_d = np.zeros(NX)
         for k in range(N):
             Ak = Ad_list[k]
             Aqp[NX * k:NX * (k + 1)] = Ak @ prev_A
@@ -132,8 +174,58 @@ class ConvexMpc:
                 Bqp[NX * k:NX * (k + 1), :NU * k] = (
                     Ak @ Bqp[NX * (k - 1):NX * k, :NU * k])
             Bqp[NX * k:NX * (k + 1), NU * k:NU * (k + 1)] = Bd_list[k]
+            prev_d = Ak @ prev_d + cd_list[k]
+            Dqp[NX * k:NX * (k + 1)] = prev_d
             prev_A = Aqp[NX * k:NX * (k + 1)]
-        return Aqp, Bqp
+        return Aqp, Bqp, Dqp
+
+    # ------------------------------------------------------------------
+    def reset_disturbance(self):
+        """Forget the estimate.  Handover and reset both change the plant the
+        residual was measured against (different contact set, robot possibly
+        moved), so carrying it across is worse than starting from zero."""
+        self.d_body[:] = 0.0
+        self._pred = None
+        self._pred_ok = False
+
+    # ------------------------------------------------------------------
+    def _observe(self, x0, yaw):
+        """Update the residual wrench from the one-step prediction error.
+
+        Last tick we predicted where this tick's state would be, using the same
+        A/B the QP planned with and the forces we actually applied.  Whatever is
+        left over is, by construction, the part of the plant the model does not
+        have.  Converting the velocity error back through the mass and inertia
+        gives the wrench that would have produced it.
+
+        Gated on the previous solve having succeeded with a foot on the ground:
+        during flight or a failed solve the applied forces are not what the
+        model thinks they are, and the residual is meaningless rather than
+        merely noisy.
+        """
+        if not C.MPC_DIST_ENABLE or self._pred is None or not self._pred_ok:
+            return
+        err = x0 - self._pred
+        if not np.all(np.isfinite(err)):
+            return
+
+        Rz = rot_z(yaw)
+        f_inst = C.MASS * err[9:12] / self.dt
+        m_inst = (Rz @ C.INERTIA @ Rz.T) @ err[6:9] / self.dt
+        inst = np.concatenate((Rz.T @ f_inst, Rz.T @ m_inst))
+
+        # inst is the residual STILL UNACCOUNTED FOR, not the total disturbance:
+        # the prediction already contains the current estimate, so whatever is
+        # left over is d_true - d_body.  Integrate it.  Filtering *toward* it
+        # subtracts the estimate twice and parks the fixed point at half the
+        # true value -- which looks like a working observer and a plant that is
+        # only half as biased as it really is.
+        a = _alpha(C.MPC_DIST_FILTER_HZ, self.dt)
+        self.d_body += a * inst
+        np.clip(self.d_body[0:3], -C.MPC_DIST_F_MAX, C.MPC_DIST_F_MAX,
+                out=self.d_body[0:3])
+        np.clip(self.d_body[3:6], -C.MPC_DIST_M_MAX, C.MPC_DIST_M_MAX,
+                out=self.d_body[3:6])
 
     # ------------------------------------------------------------------
     def solve(self, x0, x_ref, yaw_traj, r_traj, contact_table):
@@ -146,7 +238,8 @@ class ConvexMpc:
         Returns (4,3) forces to apply now, in the world frame.
         """
         N = self.N
-        Aqp, Bqp = self._condense(x0, yaw_traj, r_traj)
+        self._observe(x0, yaw_traj[0])
+        Aqp, Bqp, Dqp = self._condense(x0, yaw_traj, r_traj)
 
         L = np.diag(self.L)
         # force regularisation + first difference smoothing
@@ -158,7 +251,7 @@ class ConvexMpc:
                 D[NU * k:NU * (k + 1), NU * (k - 1):NU * k] = -np.eye(NU)
         K = K + C.MPC_R_DFORCE * (D.T @ D)
 
-        err0 = Aqp @ x0 - x_ref.reshape(-1)
+        err0 = Aqp @ x0 + Dqp - x_ref.reshape(-1)
         H = 2.0 * (Bqp.T @ L @ Bqp + K)
         H = 0.5 * (H + H.T)
         g = 2.0 * (Bqp.T @ L @ err0)
@@ -205,10 +298,17 @@ class ConvexMpc:
 
         sol = np.array(self.qp.results.x).flatten()
         if not np.all(np.isfinite(sol)):
+            self._pred_ok = False
             return self._gravity_fallback(contact_table[0]), False
 
         u0 = sol[:NU]
         self.u_prev = u0.copy()
+
+        # What the model says the next state will be, given what we are about to
+        # apply.  Next tick compares this against the measurement -- see _observe.
+        Ad0, Bd0, cd0 = self._first
+        self._pred = Ad0 @ x0 + Bd0 @ u0 + cd0
+        self._pred_ok = solved and bool(np.any(contact_table[0]))
         return u0.reshape(4, 3), True
 
     # ------------------------------------------------------------------
