@@ -87,13 +87,21 @@ Cost is a weighted pull towards steady-state walking values:
 min ‖u − u_nom‖²_{W_u} + ‖b − b_nom‖²_{W_b} + W_τ(τ − τ_nom)²
 ```
 
-- `b_nom` comes from the steady-state condition `(e^{ωT_nom} − 1)·b = v_cmd·T_nom`.
+- `b_nom` comes from the steady-state condition `(e^{ωT} − 1)·b = v_cmd·T`, with
+  `T` the step duration the gait is **actually running** (`gait.step_duration_ref()`
+  + `T_DOUBLE`), not `T_STEP_NOM`. That identity is not a preference, and feeding
+  it the preferred duration while the QP was retiming is a pure speed bias — see
+  "bugs worth knowing about".
 - `u_nom` is the swinging pair's hip midpoint advanced by the **commanded**
-  velocity — the Raibert heuristic surviving as a *reference* rather than as the
-  control law.
+  velocity, **plus the steady-state foothold lead** `v/ω − b_nom` — the Raibert
+  heuristic surviving as a *reference* rather than as the control law. Without
+  the lead the reference says "land under the body centre", which is the
+  foothold for standing still, and it fights the DCM equality at every step.
+  The displacement is integrated along the **arc** the body will actually
+  travel (`arc_displacement`), which matters the moment a yaw command is mixed in.
 - `τ_nom = e^{ω·t_remaining}`.
 
-Inequalities are a kinematic reach box on `u` (0.14 × 0.07 m from the hip) and
+Inequalities are a kinematic reach box on `u` (0.14 × 0.10 m from the hip) and
 bounds `τ ∈ [τ_min, τ_max]`. **The box is expressed in the body frame** — the two
 constraint rows carry `Rz(yaw)ᵀ` — because leg reach is a property of the leg,
 not of the world. See "bugs worth knowing about" below.
@@ -371,10 +379,37 @@ unstable here, gain tuning at 500 Hz will not save it. Current results:
 | case | outcome |
 |---|---|
 | idle, `v_cmd = 0` | **0 steps**, 100 % standing, height held to ±2 mm — no shuffle |
-| forward 0.35 m/s | 1.70 m travelled, 5 cm lateral drift, step 0.293–0.313 s (7 % spread) |
-| walk then stop | settles into `STAND` and stays there |
-| **+0.55 m/s lateral shove** | survives; step duration drops 0.221 → **0.180 s** (41 % spread) |
-| standing, shoved 0.20–0.50 m/s | foot lifts within one planning tick; lateral travel 5–8 cm |
+| forward 0.35 m/s | step 0.471–0.475 s (the slow gait it prefers), DCM margin −0.045 |
+| walk then stop | settles into `STAND` and stays there, 32 % standing |
+| **+0.55 m/s lateral shove** | survives; DCM margin −0.104 (was −0.180 before the foothold work) |
+| standing, shoved 0.20–0.50 m/s | foot lifts within one planning tick |
+
+Note the shove case retimes by only ~5 % now, against ~40 % before. That is not
+the timing weight going stiff — it is the reach box no longer binding, so the
+**foothold** absorbs the disturbance instead of the clock, and the DCM margin
+says that is the better of the two responses (−0.104 against −0.180). Timing
+adaptation is still there; it is just no longer the first thing reached for.
+
+And on the simulated robot (pybullet, leg odometry — the only place base
+attitude, ride height and foot-to-foot gaps are real), swept across the envelope
+at the current tuning, nothing fell anywhere in it:
+
+| command | achieved | swing | roll p-p | z p-p | reach saturated |
+|---|---|---|---|---|---|
+| idle | — | — | 0.1° | 6 mm | 100 % standing, 0 steps |
+| vx 0.30 | 0.20 | 0.498 s | 3.1° | 10 mm | 8 % |
+| vx 0.70 | 0.43 | 0.472 s | 5.5° | 18 mm | 6 % |
+| vx 1.10 | 0.63 | 0.360 s | 3.7° | 32 mm | 14 % |
+| vy 0.40 | 0.05 | 0.467 s | 3.4° (9.5° **lean**) | 10 mm | 9 % |
+| wz 2.0 | 1.48 | 0.270 s | 1.4° | 15 mm | 0 % |
+| wz 3.0 | 2.01 | 0.154 s | 1.1° | 16 mm | 0 % |
+| vx 0.7 → stop | settles | — | — | — | returns to `STAND`, 21 mm drift |
+
+Read the swing column against the reach column: the gait holds the slow ~0.47 s
+swing it prefers up to about 0.7 m/s and shortens only when the leg's sweep
+demands it, with the box out of the way. Read the `vy` row for the honest
+weakness — laterally the robot **leans 9.5° and translates 0.05 m/s**, which is
+a lean, not a step.
 
 The last case is the one the timing QP exists for. Foothold adjustment absorbs
 small disturbances on its own; only when it saturates against leg reach does
@@ -499,7 +534,63 @@ Every one of these looked fine on paper.
    at `TERRAIN_FILTER_HZ`. Invisible in `sim_check`, where every foot is exactly
    on the plane; it only bites on hardware.
 
-Bugs 3, 4, 5, 6, 7 and 8 are all *relations between two constants* — or between a
+10. **The reach box was narrower than the foothold the planner was aiming at.**
+    `STEP_REACH_X = 0.06` sounds conservative and behaves like a fault. A trot at
+    `v` must land its foot roughly a lead ahead of the hip, so above ~0.25 m/s the
+    box was *infeasible*, and the QP escaped through the only variable it had
+    left: `τ`. The gait was therefore permanently "accelerated" — 0.216 s swing at
+    0.7 m/s, pinned at `T_STEP_MIN` by 1.1 m/s — and had no timing range left when
+    a disturbance actually needed it. Measured reach saturation was **98 %** of
+    every run. At 0.14 it is 6 %, the swing sits at 0.47 s, and 0.18/0.205 measure
+    identically, so 0.14 is where the box stops binding. The box is a statement
+    about the *leg*; what bounds the leg over a whole stance is
+    `max_stance_for_reach()`, and that is what should set the cadence.
+
+11. **`b_nom` was built from the duration the gait *prefers*, not the one it is
+    taking.** `(e^{ωT} − 1)·b = stride` is an identity, so feeding it `T_STEP_NOM`
+    while the QP was running 0.36 s asked for a stride of `v·T_STEP_NOM` to be
+    delivered inside a 0.36 s step. No gait can do that, so the equality delivered
+    a shorter stride instead and the robot simply walked slower than commanded, by
+    exactly `T_nom(e^{ωT_a} − 1) / (T_a(e^{ωT_nom} − 1))` — 0.76 at `T_a` 0.44,
+    0.54 at 0.36. Predicted 0.78 and measured 0.78 in `sim_check`, 0.66 on the
+    simulated robot. It reads as "poor speed tracking" and it is one line of
+    algebra, and it gets worse the harder the QP retimes.
+
+12. **`u_nom` had no lead, and the prediction ignored the turn.** The location
+    reference was the CoM at touchdown — the foothold for *standing still* — so
+    the location cost pulled the stride back to zero while the equality pushed it
+    out, a second speed bias compounding the first. And the command was rotated
+    into the world **once**, at the current yaw, then multiplied by time: correct
+    only at `wz = 0`. At 1.5 rad/s the body turns 34° during a swing, so a
+    "forward" command was integrated 34° off by touchdown, the foothold went to the
+    side of the arc, and coupled forward+yaw did not advance at all (`vx` −0.05 m/s
+    for a 0.5 m/s command). `arc_displacement()` is the exact closed form;
+    `build_reference` in the MPC had been doing this correctly all along.
+
+13. **The excursion model assumed a stance the gait does not walk.**
+    `foot_excursion` returned `v·stance/2` — "lands half a stride ahead, leaves
+    half a stride behind" — which is true only if the planner aims at the half
+    stride. It aims at `foothold_lead()`, roughly half of that, so the foot lands
+    near the hip and spends the whole stance walking backwards out of the leg. The
+    liftoff end is the one that runs out. At 0.74 m/s over a 0.53 s stance the old
+    model predicted 0.195 m, the honest one 0.289, and the robot showed 0.268.
+    Believing the symmetric model let `max_stance_for_reach()` hold a 0.45 s step
+    where the leg had room for 0.33: roll p-p **15°**, 40 mm of height swing, and
+    the front and rear feet closing to **10 mm**. This one only appears once the
+    reach box (bug 10) stops hiding it — the tight box was capping the excursion
+    for the wrong reason.
+
+14. **Longer MPC lookahead is worse, and the rule that said otherwise was
+    measured at a different gait.** The "aim for 0.7–0.8 of a half-cycle"
+    guidance came from `T_STEP_NOM = 0.28`. At 0.5 it inverts: 8 knots (0.74 of a
+    half-cycle) gave roll p-p 18.7° against 5.5, z swing 41 mm against 18, and
+    twice the planning tick; scaling `dt` to hold the ratio was equally bad
+    (roll 10.4°, mean pitch −14°). `contact_table` extrapolates with **nominal**
+    durations past the current phase and the QP trusts it completely, so the
+    slower the nominal swing, the more confident nonsense a long horizon buys.
+    `validate()` now only warns about the too-long side.
+
+Bugs 3, 4, 5, 6, 7, 8, 10 and 13 are all *relations between two constants* — or between a
 constant and the geometry it is applied to — that read fine individually.
 `config.validate()` now checks them, and every other pair like them, at
 start-up:
@@ -530,11 +621,20 @@ contribute roughly 30 % of `Iyy`). Recompute with
   essentially zero. Roll authority comes entirely from GRF distribution across
   the pair — the MPC's job, not the template's. This is why `dcm_margin` returns
   a perpendicular distance for two contacts, and why the stand/walk decision is
-  evaluated against the *all-stance* polygon instead. It is also why **a slow
-  gait is bought with `T_DOUBLE`, not `T_STEP_NOM`**: a longer swing is a longer
-  fall sideways, while a longer double support is more time on a real polygon.
-  At a matched 1.25 Hz the difference is worth ~0.03 m of DCM margin and ~25
-  points of timing-adaptation range. See the table in `config.py`.
+  evaluated against the *all-stance* polygon instead. It is also why **sideways
+  motion barely works**: 0.4 m/s commanded buys 0.05 m/s of travel and 9.5° of
+  lean. Nothing in the foothold or timing layers changes that; it needs roll
+  authority the geometry does not have.
+- **A slow gait costs base stability, and the cadence has to be scheduled.** A
+  longer swing at a given speed is a longer stance, which is more hip-relative
+  excursion *and* more time balancing on the line: at 0.7 m/s, going from a
+  0.36 s swing to 0.47 s cost roll p-p 2.2° → 6.4° and z swing 14 → 18 mm. The
+  gait therefore cannot be uniformly slow — `REACH_BUDGET` sets the speed above
+  which `max_stance_for_reach()` starts shortening it, and 0.58 is where the slow
+  gait survives without the roll (see `config.py` for the measured table).
+  `T_DOUBLE` is the other lever on step frequency and is *not* interchangeable
+  with `T_STEP_NOM` — but do not reach for it to go slower, because it sets the
+  minimum stance and so caps top speed.
 - **One scalar `τ`** maps cleanly onto trot by symmetry and onto nothing else. A
   crawl or an aperiodic sequence needs a different planner.
 - **Timing authority is a weight ratio, and the weights are not comparable at

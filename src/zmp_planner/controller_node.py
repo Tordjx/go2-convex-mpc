@@ -272,6 +272,7 @@ class Go2Locomotion(Node):
             next_legs = self.gait.next_swing_legs
             t_elapsed = self.gait.t_phase if swing_legs else 0.0
             t_touchdown = self.gait.time_to_touchdown()
+            t_step_ref = self.gait.step_duration_ref()
             can_retime = self.gait.can_retime()
 
         t0 = time.perf_counter()
@@ -324,7 +325,7 @@ class Go2Locomotion(Node):
 
         u, T, info = self.planner.solve(
             p_com[:2], v_com[:2], u_0, yaw, cmd, planning_legs, t_elapsed,
-            t_touchdown, wz_meas=s.w_base[2])
+            t_touchdown, wz_meas=s.w_base[2], t_step=t_step_ref)
 
         targets = self.planner.split_virtual_foot(u, yaw, planning_legs,
                                                   height=terrain_z, wz=cmd.wz,
@@ -382,9 +383,35 @@ class Go2Locomotion(Node):
         Rz = K.rot_z(yaw)
         v_world = Rz[:2, :2] @ np.array([cmd.vx, cmd.vy])
 
+        # THE ADVANCE GOES AT THE END OF THE LOOP, AND THE OFF-BY-ONE IS NOT
+        # COSMETIC.  r_traj[k] parameterises A_k/B_k, which linearise the
+        # dynamics at the START of interval k -- X[0] = A_0 x0 + B_0 u_0, so
+        # r[0] is the moment arm at t = 0, about the CoM the robot has NOW.
+        # Advancing first made r[0] the moment arm about a CoM one knot (50 ms)
+        # in the future, i.e. every first-knot moment was computed about a point
+        # v * MPC_DT away in the direction of travel.
+        #
+        # That is a constant model bias proportional to the COMMANDED velocity
+        # (1.5 cm at 0.3 m/s, ~2.4 Nm against the body weight), and an MPC with
+        # no integral action answers a constant bias with a constant offset: the
+        # body settled into a steady bank INTO the direction of travel, +8.1 deg
+        # of roll at vy 0.3 and -13.9 deg of pitch at vx 0.7, and it held there
+        # while the QP predicted every tick that it was about to level out.
+        #
+        # It read as "lateral does not work" because roll is where it hurts --
+        # INERTIA is [0.079, 0.209, 0.226], so roll deflects ~2.6x per unit
+        # moment, and a trot's diagonal support gives roll no base to push
+        # against.  Pitch absorbed the same bug as a nose-down trim.  The tell
+        # was that a PUSH behaved perfectly: a push does not set cmd, so p_pred
+        # never ran away and the bias was not there.
+        #
+        # Fixing it: roll 8.14 -> -0.39 deg at vy 0.3, pitch -19.63 -> -0.02 at
+        # vx 1.0, and speed tracking improves with it (vx 1.0 achieved 0.843 ->
+        # 1.026).  Note build_reference advancing BEFORE it assigns is correct
+        # and must stay: x_ref[k] is the reference for X[k], the state at
+        # t = (k+1) dt.  The two loops legitimately differ by one knot.
         p_pred = p_com.copy()
         for k in range(N):
-            p_pred = p_pred + np.array([v_world[0], v_world[1], 0.0]) * dt
             for leg in range(4):
                 if contact_table[k, leg]:
                     touchdown = k > 0 and not contact_table[k - 1, leg]
@@ -396,6 +423,7 @@ class Go2Locomotion(Node):
                         hip = p_pred + Rz @ C.FOOT_NOMINAL[leg]
                         current[leg] = np.array([hip[0], hip[1], terrain_z])
                 r[k, leg] = current[leg] - p_pred
+            p_pred = p_pred + np.array([v_world[0], v_world[1], 0.0]) * dt
         return r
 
     # ------------------------------------------------------------------

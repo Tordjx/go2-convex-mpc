@@ -44,6 +44,31 @@ from . import config as C
 from .kinematics import rot_z
 
 
+def arc_displacement(yaw, v_body, wz, t):
+    """World xy displacement of a body holding a body-frame velocity while yawing.
+
+    Closed form of
+
+        dp = integral_0^t Rz(yaw + wz s) v ds
+
+    The planner used to freeze ``v_world = Rz(yaw) v`` and multiply by t, which
+    is only correct at wz = 0.  Coupled commands are the common case on the pad
+    and the error is large: at 1.5 rad/s the body turns 34 deg during a 0.4 s
+    swing, so a "forward" command was integrated 34 deg off by touchdown.  The
+    foothold went to the side of the arc, the DCM reference disagreed with the
+    yaw reference the MPC was tracking, and forward+yaw did not advance at all
+    (measured vx -0.05 m/s for a 0.5 m/s command, in the SRBD check and on the
+    simulated robot alike).  ``convex_mpc.build_reference`` already integrates
+    the rotation knot by knot; this is the same statement, exactly.
+    """
+    v = np.asarray(v_body, dtype=float)
+    if abs(wz) < 1e-4:                      # straight line: the old expression
+        return rot_z(yaw)[:2, :2] @ v * t
+    ds = np.sin(yaw + wz * t) - np.sin(yaw)
+    dc = np.cos(yaw + wz * t) - np.cos(yaw)
+    return np.array([[ds, dc], [-dc, ds]]) @ v / wz
+
+
 class DcmStepPlanner:
     def __init__(self):
         self.omega = np.sqrt(C.GRAVITY / C.BODY_HEIGHT)
@@ -68,7 +93,7 @@ class DcmStepPlanner:
 
     # ------------------------------------------------------------------
     def solve(self, p_com_xy, v_com_xy, u_0, yaw, cmd, swing_legs,
-              t_elapsed=0.0, t_touchdown=None, wz_meas=None):
+              t_elapsed=0.0, t_touchdown=None, wz_meas=None, t_step=None):
         """Returns (u, T_total, info).
 
         p_com_xy : CoM position, world, xy
@@ -78,6 +103,10 @@ class DcmStepPlanner:
         cmd      : CommandInput
         swing_legs: leg indices about to touch down
         t_elapsed: time already spent in the current swing phase
+        t_step   : swing duration this step is expected to have -- the one the
+                   QP settled on last tick, not the one it prefers.  See the
+                   b_nom comment below; passing None falls back to T_STEP_NOM,
+                   which is what the speed bias came from.
 
         ``tau`` is parameterised over the time *remaining* in the step, not the
         full step.  This is not cosmetic: with a full-step tau, re-solving at
@@ -117,25 +146,79 @@ class DcmStepPlanner:
         # body, and the body overshoots the command.  Taking the larger of the
         # two keeps the bound honest whichever is leading.
         wz_eff = abs(cmd.wz) if wz_meas is None else max(abs(cmd.wz), abs(wz_meas))
-        stance_ok = C.max_stance_for_reach(v_com_xy[0], v_com_xy[1], wz_eff)
+        # v_com_xy is WORLD; max_stance_for_reach's two budgets are BODY frame and
+        # they are not the same number -- longitudinal is leg reach (0.183 m),
+        # lateral is the left-right foot gap closing to MIN_FOOT_GAP (0.164 m).
+        # Handing it world components asks the wrong budget of a yawed robot: at
+        # yaw 90 deg a purely forward walk was judged against the collision limit
+        # and a strafe against the leg limit, i.e. exactly backwards.  Same
+        # argument as the reach box being written in the body frame below.
+        v_body = rot_z(yaw)[:2, :2].T @ v_com_xy
+        stance_ok = C.max_stance_for_reach(v_body[0], v_body[1], wz_eff)
         t_step_max = min(C.T_STEP_MAX, stance_ok - 2.0 * C.T_DOUBLE)
         tau_max = np.exp(omega * max(t_step_max - t_elapsed, 0.05))
 
         # --- nominal quantities -------------------------------------------
-        v_world = rot_z(yaw)[:2, :2] @ np.array([cmd.vx, cmd.vy])
-        step_len = v_world * C.T_STEP_NOM
-        # steady state over a *whole* step: (exp(omega T) - 1) b = step length.
-        # b is the end-of-step offset, so this reference does not depend on how
-        # much of the current step has already elapsed.
-        b_nom = step_len / max(np.exp(omega * C.T_STEP_NOM) - 1.0, 1e-6)
+        # THE STEP DURATION b_nom IS BUILT FROM HAS TO BE THE ONE THE ROBOT WILL
+        # TAKE, NOT THE ONE IT PREFERS.  Below, (exp(omega T) - 1) b = stride is
+        # a steady-state *identity*, not a preference: b is what the DCM offset
+        # has to be for a stride of v*T to repeat.  Feeding it T_STEP_NOM while
+        # the timing QP was retiming to 0.36 s asked for a stride of
+        # v*T_STEP_NOM to be delivered inside a 0.36 s step, which no gait can
+        # do, so the equality delivered a *shorter* stride instead and the robot
+        # simply walked slower than commanded.  The bias is exactly
+        #
+        #   achieved/commanded = T_nom (e^{w T_a} - 1) / (T_a (e^{w T_nom} - 1))
+        #
+        # -- 0.76 at T_a = 0.44, 0.54 at 0.36, 0.29 at 0.20 -- and that is what
+        # the measurements showed: 0.78x in sim_check (T_a 0.44) and 0.66x on the
+        # simulated robot (T_a 0.36).  It was read as "poor speed tracking" for a
+        # long time; it is one algebraic inconsistency, and it gets worse the
+        # harder the QP retimes, which is exactly when you least want it.
+        #
+        # tau_nom above still pulls towards T_STEP_NOM: the *preference* for a
+        # slow gait belongs there, and the QP is free to leave it.  This line is
+        # about being consistent with the step actually being taken.
+        t_step = C.T_STEP_NOM if t_step is None else float(t_step)
+        # The recursion's step is touchdown to touchdown, which in a trot with an
+        # overlap is the swing PLUS the double support, not the swing alone.
+        t_cycle = max(t_step + C.T_DOUBLE, 1e-3)
+        step_len = arc_displacement(yaw, (cmd.vx, cmd.vy), cmd.wz, t_cycle)
+        b_nom = step_len / max(np.exp(omega * t_cycle) - 1.0, 1e-6)
 
-        # nominal foothold: hips of the swinging pair at predicted touchdown.
-        # This is the Raibert term surviving as a *reference* rather than as
-        # the law itself, so it is built from the COMMAND: it says where we
-        # would like to step if the robot were already at the commanded speed.
+        # nominal foothold: where the swinging pair should land if the robot were
+        # already walking steadily at the commanded velocity.  This is the
+        # Raibert term surviving as a *reference* rather than as the law itself,
+        # so it is built from the COMMAND.  The body frame it is expressed in is
+        # the one the body will HAVE at touchdown -- yaw + wz * t_td -- for the
+        # same reason split_virtual_foot uses that yaw: the leg lands on the
+        # robot's future attitude, not its present one.
+        #
+        # THE LEAD TERM IS NOT DECORATION.  Steady state means xi(T) = u + b, and
+        # xi = x + v/omega, so at touchdown the new support must sit
+        #
+        #     u = x_td + v_td/omega - b
+        #
+        # ahead of the CoM -- 0.086 m at 0.7 m/s, 0.18 m at 1.5.  Without it the
+        # reference said "land directly under the body centre", which is the
+        # foothold for standing still, so the location cost fought the DCM
+        # equality at every step: the equality wants the stride, the location
+        # term pulls it back to zero, and the compromise walks at 0.82x the
+        # command.  That is a SECOND speed bias on top of the b_nom one below --
+        # they compound (0.66x measured on the robot) and they have to be fixed
+        # together or the second one masks the first.
+        #
+        # Note this is the template's own algebra, not a heuristic: it is exact
+        # for the LIPM at the reference b and it vanishes at v = 0.  It is
+        # deliberately NOT the textbook half-stride v*T/2 (0.136 m at 0.7 m/s),
+        # which assumes the CoM sits symmetric about the support -- true for
+        # omega*T ~ 1, wrong at the omega*T ~ 2.4 a slow trot runs at.
         foot_mid = np.mean([C.FOOT_NOMINAL[l][:2] for l in swing_legs], axis=0)
-        Rz2 = rot_z(yaw)[:2, :2]
-        u_nom = p_com_xy + v_world * t_td + Rz2 @ foot_mid
+        Rz2 = rot_z(yaw + cmd.wz * t_td)[:2, :2]
+        v_td = Rz2 @ np.array([cmd.vx, cmd.vy])      # world velocity at touchdown
+        u_nom = (p_com_xy + arc_displacement(yaw, (cmd.vx, cmd.vy), cmd.wz, t_td)
+                 + Rz2 @ foot_mid
+                 + C.FOOTHOLD_LEAD * (v_td / omega - b_nom))
 
         # ...and the reach anchor is built from the MEASURED velocity: where the
         # hips will actually be at touchdown, at the speed the robot is really
@@ -192,6 +275,10 @@ class DcmStepPlanner:
         # 0.142 m half-track, i.e. the swing foot crosses the centreline into
         # its neighbour and the legs collide.  Rotating the two constraint rows
         # costs nothing and keeps the QP the same size.
+        #
+        # Rz2 is the yaw at TOUCHDOWN, not now: the leg has to reach the foothold
+        # when it lands, and while turning those are different frames (34 deg
+        # apart at 1.5 rad/s over a 0.4 s swing).
         reach_body = Rz2.T @ u_reach
         lb = np.array([reach_body[0] - C.STEP_REACH_X,
                        reach_body[1] - C.STEP_REACH_Y,

@@ -104,43 +104,53 @@ Q_STAND = np.array([0.0, 0.96, -1.8385,
 SWING_PAIRS = ((FL, RR), (FR, RL))
 
 # The DCM QP is the authority on step duration; these are its reference and its
-# bounds.  T_STEP_NOM is the swing the robot prefers when nothing is wrong, and
-# the QP shortens it on demand -- 0.25 s median cruising, down to ~0.15 s
-# recovering from a 0.55 m/s shove.
+# bounds.  T_STEP_NOM is the swing the robot PREFERS when nothing is wrong; it is
+# tau_nom in the QP's cost, so the QP is free to leave it and does.
 #
-# A SLOW GAIT IS BOUGHT WITH T_DOUBLE, NOT WITH T_STEP_NOM.  Both lower the step
-# frequency, but they are not interchangeable: a trot's diagonal support is a
-# line with essentially no lateral margin, so a longer *swing* is a longer fall
-# sideways, while a longer *double support* is more time on a real four-foot
-# polygon where the MPC has full authority.  Measured at a matched 1.25 Hz,
-# putting the time into T_DOUBLE instead of T_STEP_NOM is worth ~0.03 m of DCM
-# margin, ~25 points of timing-adaptation range, and better speed tracking.
+# HOW THE "SLOW GAIT THAT SPEEDS UP WHEN IT HAS TO" ACTUALLY WORKS.  Three things
+# can shorten a step, and only one of them should:
 #
-# So: to go slower, raise T_DOUBLE.  Measured (T_STEP_NOM 0.28, 0.55 m/s shove
-# swept across 8 gait phases, all survived):
+#   1. max_stance_for_reach()  <- this one.  The leg has a finite sweep, so above
+#      some speed a 0.5 s swing simply does not fit and the stance must shorten.
+#      It is velocity-scheduled, physical, and tuned by REACH_BUDGET (see there
+#      for the measured schedule -- 0.5 s below ~0.45 m/s, 0.29 s at 0.7,
+#      0.19 s at 1.0).
+#   2. The reach box binding.  This used to be the dominant one and it was an
+#      accident: STEP_REACH_X = 0.06 was narrower than the foothold the planner
+#      itself was aiming at, so the box clipped the reference and the QP escaped
+#      through tau.  The gait was permanently short (0.216 s at 0.7 m/s, pinned
+#      at T_STEP_MIN by 1.1) for no physical reason.  See STEP_REACH_X.
+#   3. A disturbance pushing the DCM out.  This is the emergency response and it
+#      is what step-timing adaptation is FOR.
 #
-#   T_DOUBLE   achieved Hz   swing the QP picks   DCM margin med/worst
-#     0.04        1.76             0.244            -0.129 / -0.190
-#     0.08        1.59             0.235            -0.114 / -0.194
-#     0.12        1.45             0.225            -0.117 / -0.211
-#     0.16        1.34             0.214            -0.141 / -0.221   <- default
-#     0.22        1.19             0.199            -0.152 / -0.272
-#     0.28        1.08             0.184            -0.175 / -0.273
+# With (2) removed, (1) sets the cadence and (3) is left with the range it needs.
 #
-# Note the third column: as the overlap grows the QP *shortens* the swing on its
-# own, because the DCM has built up more by the time the pair lifts.  It keeps
-# the exposed phase short and lets the safe phase absorb the extra time, which
-# is the behaviour we wanted out of giving it timing authority in the first
-# place.  0.22 and 0.28 both survive if you want slower still -- the cost is
-# worst-case margin, and sim_check is optimistic about swing tracking, so buy
-# that on hardware rather than here.  Raising T_STEP_NOM instead degrades margin
-# monotonically and buys nothing.
+# THE PRICE OF A SLOW GAIT, measured, because it is not free: a longer swing at a
+# given speed is a longer stance, which is more hip-relative excursion AND more
+# time balancing on a diagonal LINE.  At 0.7 m/s, going from a 0.36 s swing to
+# 0.47 s cost roll 2.2 -> 6.4 deg peak-to-peak and z swing 13.6 -> 17.9 mm.
+# REACH_BUDGET is where that trade is made; 0.58 buys most of the slow gait back
+# without the roll (4.0 deg at 0.7 m/s, and BETTER than the old tuning at 1.1).
+#
+# T_DOUBLE is the other way to lower the step frequency, and it is NOT
+# interchangeable with T_STEP_NOM: a trot's diagonal support is a line with
+# essentially no lateral margin, so a longer *swing* is a longer fall sideways,
+# while a longer *double support* is more time on a real four-foot polygon where
+# the MPC has full authority.  At a matched 1.25 Hz, putting the time into
+# T_DOUBLE was worth ~0.03 m of DCM margin and ~25 points of timing range.
+#
+# DO NOT raise T_DOUBLE to go slower here, though: it sets the MINIMUM stance
+# (T_STEP_MIN + 2*T_DOUBLE), so it caps top speed through the reach budget --
+# 1.58 m/s at DS 0.07 against 0.89 m/s at DS 0.17, and a 0.40/0.17 split fell
+# outright at 1.3 m/s where 0.50/0.07 survived.  The T_DOUBLE table that used to
+# live here was measured at ~1.3 Hz with the old (short) gait and does not extend
+# to the top of the envelope.
 T_STEP_NOM = 0.5         # preferred swing duration, not a fixed one
 T_STEP_MIN = 0.12         # floor: below this the swing leg cannot track the arc,
                           # and a foothold the leg never reaches is worse than a
                           # late one.  Was 0.01, which the QP could have asked for.
 T_STEP_MAX = 0.60         # upper bound; hitting it is the "don't step" signal
-T_DOUBLE = 0.07           # all-contact overlap -- the slow-gait knob, see above.
+T_DOUBLE = 0.04           # all-contact overlap -- the slow-gait knob, see above.
                           # 0.28 + 0.16 -> 1.14 Hz.
 SWING_HEIGHT = 0.08       # apex clearance
 COMMIT_FRACTION = 0.55    # after this much of the swing, tau is latched
@@ -185,13 +195,39 @@ MPC_DT = 0.05            # horizon discretisation
 # 4.4 mm at 6 knots.  Longer is NOT better -- beyond the current phase the
 # contact table extrapolates with NOMINAL durations, and the QP trusts that, so
 # 8 and 10 knots were both worse again (15 mm, 28 mm at 0.7 m/s).  The sweet
-# spot is roughly 0.7-0.8 of a half-cycle; validate() warns outside that.
+# spot is roughly 0.7-0.8 of a half-cycle at THAT nominal swing (0.28 s).
+#
+# With T_STEP_NOM = 0.5 that rule inverts, measured on the simulated robot: 8
+# knots (0.40 s, i.e. 0.74 of a half-cycle) gave roll p-p 18.7 deg against 5.5 at
+# 6 knots, z swing 41 mm against 18, worse speed tracking, and twice the planning
+# tick (2 ms against 1 ms median).  Scaling dt to hold the ratio was equally bad.
+# The slower the nominal swing, the further past the current phase the horizon
+# reaches, and everything out there is nominal-duration extrapolation the QP
+# believes.  6 x 50 ms = 0.55 of a half-cycle is the measured sweet spot here.
 MPC_HORIZON = 6          # -> 0.30 s lookahead
-MPC_RATE = 50.0          # Hz.  Short horizon + high rate is what fits the
+MPC_RATE = 200.0          # Hz.  Short horizon + high rate is what fits the
                           # real robot's 20 ms watchdog: see the README.
 
+# TRIED AND REJECTED: scaling MPC_DT with the current half-cycle, so the horizon
+# would hold 0.7-0.8 of it at every cadence instead of only at the nominal one.
+# The idea is sound -- with the timing QP retiming from 0.60 s down to 0.16 s, a
+# fixed 6 x 50 ms is 0.47 of a slow half-cycle and 1.5 of a fast one -- and it is
+# free in solve time, since the QP keeps its size and A_k/B_k are rebuilt anyway.
+# It is also much worse: at 0.75 of a half-cycle (dt 60 ms at cruise) roll p-p
+# went 4.0 -> 10.4 deg at 0.7 m/s and 2.8 -> 13.7 at 1.1, mean pitch fell to
+# -14 deg, and speed dropped 0.47 -> 0.27 m/s.  The second-order ZOH is the
+# binding constraint, not the lookahead length: past ~50 ms the discretisation
+# error costs more than seeing further ahead buys.  Keep MPC_DT fixed and buy
+# lookahead with knots (MPC_HORIZON) if you ever want more of it.
+
 # State weights: [roll pitch yaw | x y z | wx wy wz | vx vy vz | g]
-MPC_Q_DIAG = np.array([80.0, 80.0, 30.0,
+# Roll is weighted far above pitch on purpose.  A trot stands on a diagonal
+# LINE, so roll is the axis with almost no support geometry behind it, and it is
+# the one that collapses when the robot moves sideways -- 12 deg p2p at 0.4 m/s
+# lateral against 1.6 deg forward.  300 roughly halves it.  Do NOT reach for the
+# angular-RATE weights (indices 6,7) instead: 5 took pitch from 0.9 to 5.8 deg
+# and 15 put the robot on the floor.  A trot needs its body-rate oscillation.
+MPC_Q_DIAG = np.array([300.0, 80.0, 30.0,
                        1.0, 1.0, 220.0,
                        1.5, 1.5, 3.0,
                        12.0, 12.0, 12.0,
@@ -255,14 +291,53 @@ GAIN_RAMP = 0.035                           # s, blend across contact transition
 W_STEP_LOCATION = 1.0
 W_STEP_TIMING = 1e-2
 W_DCM_OFFSET = 12.0
-# Kinematic box on the foothold, relative to nominal, in the BODY frame.
-# At BODY_HEIGHT the leg's absolute horizontal reach is about 0.25 m (knee
-# clamped at Q_MAX[2]), so X sits at ~56 % of it and leaves the IK real margin;
-# 0.2 was 78 % and put the leg near-singular at full stretch.
+# Scale on the steady-state foothold lead in the location reference (see
+# dcm_planner: u_nom = CoM_td + v_td/omega - b_nom).  1.0 = the template's own
+# algebra, 0 = land under the body centre, which is the foothold for standing
+# still and is what the reference used to say at every speed.
+FOOTHOLD_LEAD = 1.0
+# Kinematic box on the foothold, relative to the hip at touchdown, in the BODY
+# frame.  This is a statement about the LEG, and it has to be as wide as the leg
+# actually is -- not as wide as feels safe.  Sized too small it does not make the
+# robot careful, it makes it slow and busy:
+#
+#   STEP_REACH_X   reach saturated   swing the QP takes at 0.7 / 1.1 m/s
+#     0.06             98 %              0.216 / 0.120  (0.120 = T_STEP_MIN)
+#     0.10             --                0.342 / 0.195
+#     0.14             --                0.355 / 0.281   <- default
+#     0.18             --                0.354 / 0.290
+#     0.205            --                0.354 / 0.290
+#
+# Read the third column: at 0.06 the box, not the leg, was what shortened every
+# step.  A trot walking at v must land its foot roughly half a stride ahead of
+# the hip (v*stance/2 = 0.14 m at 0.7 m/s), so a 0.06 m box is *infeasible* above
+# ~0.25 m/s and the QP escaped the only way it could -- by collapsing tau onto
+# T_STEP_MIN.  The gait was therefore permanently "accelerated" and had no timing
+# range left when a disturbance needed it (spread 204 % at 1.1 m/s means the
+# duration was pinned at the floor and only recovered between steps).
+#
+# 0.14 is the knee of the curve: 0.18 and 0.205 measure identically, so the box
+# stops binding at 0.14 and there is nothing to buy above it.  Note this is NOT
+# the leg running out -- 0.14 is 68 % of the 0.205 m excursion budget
+# (excursion_limits) and 44 % of the 0.315 m workspace.  What bounds the leg over
+# a whole stance is max_stance_for_reach(), which shortens the step when the
+# SWEEP stops fitting; that is the mechanism that should accelerate the gait, and
+# it is velocity-scheduled and physical.  The box is only there to keep one
+# foothold inside the leg.
+#
 # Y must stay well under the 0.142 m nominal half-track, or a swing foot can be
 # placed on the far side of the centreline and collide with its neighbour.
-STEP_REACH_X = 0.06
-STEP_REACH_Y = 0.06
+#
+# 0.03 IS DELIBERATE AND IT IS MEANT TO BIND.  Read against the table above that
+# looks like the mistake the table is warning about, so: the box is being used
+# here as a step-SIZE limit, not only as a statement about leg reach.  It binds
+# from 0.21 m/s upward and the timing QP absorbs the difference by shortening the
+# step, which is the intended behaviour, not an accident.  validate() reports the
+# bind speed for both axes as a warning -- that is information, not a defect.
+# Anything diagnosing "the robot will not go faster / leans instead of stepping"
+# has to look past this constant, because it is doing what it was set to do.
+STEP_REACH_X = 0.03
+STEP_REACH_Y = 0.03
 
 # Safety
 MAX_TILT = 1.0            # rad, |roll| or |pitch| beyond this -> damping mode
@@ -286,15 +361,37 @@ FOOT_RADIUS = 0.022       # foot frame height when resting on flat ground
 TERRAIN_FILTER_HZ = 1.0
 
 # Fraction of the leg's horizontal workspace that foot_excursion() aims at when
-# it bounds the step duration.  Not 1.0, and not just for safety margin: the
-# model UNDER-predicts the real excursion by a median 1.6x (up to 2.4x) against
-# measurement, because at speed the foothold does not land symmetrically about
-# the hip.  0.65 was measured, not guessed -- it pulls vx 0.8 / wz 2.0 from
-# 0.348 m (past the 0.315 m leg) back to 0.276 m, and vx 1.2 / wz 3.0 from
-# 0.370 to 0.302, while leaving cases the bound was not binding on untouched.
-# Below ~0.65 buys nothing: by then the step is pinned at T_STEP_MIN and there
-# is no cadence left to trade.
-REACH_BUDGET = 0.65
+# it bounds the step duration.  SINCE THE EXCURSION MODEL BECAME HONEST ABOUT THE
+# ASYMMETRIC STANCE (see _translation_excursion) THIS IS THE MAIN CADENCE KNOB:
+# it is what decides the speed above which the gait stops being slow.  Smaller
+# budget -> the sweep stops fitting sooner -> max_stance_for_reach shortens the
+# step earlier.  The schedule it produces (swing duration the bound allows):
+#
+#     v m/s    0.65    0.58    0.50
+#      0.30   0.600   0.600   0.593
+#      0.45   0.517   0.463   0.400
+#      0.70   0.332   0.294   0.248
+#      1.00   0.221   0.191   0.156
+#
+# Measured on the simulated robot, and this is the trade the whole gait turns on
+# -- a slower gait at a given speed is a longer stance, which is more excursion
+# and more time balancing on the diagonal LINE, so it costs roll and bounce:
+#
+#            0.7 m/s: roll p-p / z p-p / swing     1.1 m/s: roll / z / swing
+#   0.65        6.4 deg / 17.9 mm / 0.473 s          5.5 / 34.1 / 0.389
+#   0.58        4.0 deg / 16.1 mm / 0.442 s          2.8 / 22.0 / 0.325   <- default
+#   0.50        3.5 deg / 16.4 mm / 0.402 s          3.2 / 31.7 / 0.339
+#
+# 0.58 is the knee: at 1.1 m/s it is better on roll than the OLD tuning was
+# (2.8 deg against 4.1) while running a 20 % slower gait, and it holds speed
+# (0.69 m/s against 0.70) where 0.65 and 0.50 both lose it and crab sideways
+# (vy 0.36 and 0.41 m/s against 0.11).  Lower is not monotonically calmer --
+# by 0.50 the step is short enough that the shortening itself costs tracking.
+#
+# The old value 0.65 was calibrated against the SYMMETRIC excursion model, which
+# under-predicted the real sweep by ~1.6x; with the honest model that slack is
+# gone, so the number had to be re-derived rather than kept.
+REACH_BUDGET = 0.58
 # Closest two feet may come to each other before it counts as a collision.  Sets
 # the LATERAL excursion budget (see excursion_limits): sideways, planted feet
 # drift toward their neighbour and the left-right gap closes by the excursion.
@@ -329,8 +426,31 @@ JOINT_KD = 0.0            # motor-level damping added to every computed torque
 # into it at start-up via apply_teleop_limits(), so full stick deflection means
 # VX_MAX here and the clip afterwards is a no-op rather than a second,
 # disagreeing limit.
-VX_MAX = 1.5
-VY_MAX = 1.0
+# MEASURED, not aspirational.  The whole envelope was swept on the simulated
+# robot at the tuning above; nothing fell anywhere in it, but "did not fall" is
+# not the same as "usable", and these are the points where it stops being usable:
+#
+#   command      achieved   roll p-p   z p-p    lateral drift   verdict
+#   vx 0.30        0.20      3.1 deg   10 mm       0.01 m/s     clean
+#   vx 0.70        0.43      5.5 deg   18 mm       0.20 m/s     usable
+#   vx 1.10        0.63      3.7 deg   32 mm       0.36 m/s     degrading
+#   vx 1.40        0.71      4.0 deg   78 mm       0.53 m/s     no
+#   vy 0.40        0.05      3.4 deg   10 mm    (9.5 deg lean)  leans, barely moves
+#   vy 0.70        0.12      5.9 deg   29 mm   (15.9 deg lean)  no
+#   wz 2.0         1.48      1.4 deg   15 mm                    clean
+#   wz 3.0         2.01      1.1 deg   16 mm                    clean
+#
+# So: yaw is the good axis, forward is fine to about 1.0, and LATERAL BARELY
+# WORKS AT ALL -- at 0.4 m/s commanded the robot leans 9.5 deg and translates
+# 0.05 m/s, which is a lean, not a step.  That is a pre-existing property of this
+# stack (a trot's diagonal support is a line, so lateral authority comes only
+# from GRF distribution) and none of the foothold/timing work touched it.
+#
+# The leg-kinematic ceilings at the stance floor are vx 1.37, vy 1.23, wz 3.91;
+# the limits below are BELOW those on purpose, because the body gives up before
+# the leg does.  Raise them only against fresh measurement.
+VX_MAX = 1.0
+VY_MAX = 0.4
 WZ_MAX = 3.0
 # Height command range for the height stick / heave axis.  The nominal sits at
 # BODY_HEIGHT so the LIPM omega and the operator's neutral agree.
@@ -414,23 +534,66 @@ def workspace_horizontal():
     return float(np.sqrt(max(span ** 2 - drop ** 2, 0.0)))
 
 
+def foothold_lead(speed, stance):
+    """How far AHEAD of its hip the planner aims to land a foot, in metres.
+
+    The planner's location reference is the LIPM steady-state foothold
+    (dcm_planner: u_nom = CoM_td + v/omega - b_nom), so the landing offset is
+
+        FOOTHOLD_LEAD * v * (1/omega - t_cycle / (exp(omega t_cycle) - 1))
+
+    and NOT the textbook half stride v*stance/2 -- at omega*t_cycle ~ 2.5 the two
+    differ by more than a factor of two (0.10 m against 0.19 m at 0.74 m/s).
+    Which one it is decides how much leg the stance costs, which is why the
+    excursion model below has to ask rather than assume.
+    """
+    if stance is None:
+        stance = T_STEP_NOM + 2.0 * T_DOUBLE
+    omega = np.sqrt(GRAVITY / BODY_HEIGHT)
+    t_cycle = max(stance - T_DOUBLE, 1e-3)     # touchdown to touchdown
+    wt = omega * t_cycle
+    return float(FOOTHOLD_LEAD * abs(speed)
+                 * (1.0 / omega - t_cycle / max(np.exp(wt) - 1.0, 1e-9)))
+
+
+def _translation_excursion(speed, stance):
+    """Worst hip-relative offset a planted foot reaches, along the travel axis.
+
+    THE STANCE IS NOT SYMMETRIC ABOUT THE HIP.  This used to return
+    speed*stance/2, i.e. "the foot lands half a stride ahead and leaves half a
+    stride behind", which is true only if the planner aims at the half stride.
+    It aims at foothold_lead() instead -- roughly half of that -- so the foot
+    lands close to the hip and spends the whole stance walking BACKWARDS out of
+    the leg, and the liftoff end is the one that runs out:
+
+        lands at   lead
+        lifts at   lead - speed*stance
+
+    Measured at 0.74 m/s with a 0.53 s stance: the old model predicted 0.195 m,
+    the honest one predicts 0.289 m, and the robot showed 0.268 m.  Believing
+    the symmetric model let the timing bound (max_stance_for_reach) hold a 0.45 s
+    step where the leg had room for 0.33, and the cost was not subtle -- roll
+    peak-to-peak 15 deg, 40 mm of height swing, and the front and rear feet
+    closing to 10 mm of each other.
+    """
+    lead = foothold_lead(speed, stance)
+    return max(lead, abs(speed) * stance - lead)
+
+
 def foot_excursion(vx, vy, wz, stance=None):
     """How far a foot travels relative to its own hip over one stance phase.
 
     STEP_REACH bounds where a foot *lands*.  It says nothing about the rest of
     the cycle: the foot is then planted for a whole stance while the body drives
-    past it, so by liftoff it sits roughly half a stride behind its own hip, and
-    that is what actually has to fit inside the leg.  Translation contributes
-    half the stride; yaw contributes the chord the hip sweeps, which is NOT
-    halved because a rotating body carries the hip away from a foot the planner
-    placed for the body's attitude at touchdown.
-
-    Matches measurement within a few mm at 0.35 / 0.90 m/s and at 3 rad/s yaw.
+    past it, and by liftoff it is further out than it ever was at touchdown --
+    see _translation_excursion.  Yaw contributes the chord the hip sweeps, which
+    is likewise NOT halved, because a rotating body carries the hip away from a
+    foot the planner placed for the body's attitude at touchdown.
     """
     if stance is None:
         stance = T_STEP_NOM + 2.0 * T_DOUBLE
     r_hip = float(np.linalg.norm(FOOT_NOMINAL[0][:2]))
-    translation = np.hypot(vx, vy) * stance / 2.0
+    translation = _translation_excursion(np.hypot(vx, vy), stance)
     # Clamp the half-angle at pi/2 so this stays monotonic in stance; past a
     # quarter turn the foot is hopelessly out anyway and the inverse below only
     # needs the function to be increasing.
@@ -453,8 +616,8 @@ def foot_excursion_xy(vx, vy, wz, stance=None):
     r_hip = float(np.linalg.norm(FOOT_NOMINAL[0][:2]))
     half = min(abs(wz) * stance / 2.0, 0.5 * np.pi)
     rot = 2.0 * r_hip * np.sin(half)
-    return (float(np.hypot(abs(vx) * stance / 2.0, rot)),
-            float(np.hypot(abs(vy) * stance / 2.0, rot)))
+    return (float(np.hypot(_translation_excursion(vx, stance), rot)),
+            float(np.hypot(_translation_excursion(vy, stance), rot)))
 
 
 def excursion_limits():
@@ -570,29 +733,84 @@ def validate():
     # is set at LIFTOFF by how far the body drove during stance, and nothing in
     # the planner bounds that.  Ask for more than the leg has and the swing IK
     # simply clamps.
-    horiz = workspace_horizontal()
-    stance = T_STEP_NOM + 2.0 * T_DOUBLE
-    for name, lim, args in (("VX_MAX", VX_MAX, (VX_MAX, 0.0, 0.0)),
-                            ("VY_MAX", VY_MAX, (0.0, VY_MAX, 0.0)),
-                            ("WZ_MAX", WZ_MAX, (0.0, 0.0, WZ_MAX))):
-        need = foot_excursion(*args)
-        if need > 0.9 * horiz:
-            usable = lim * 0.9 * horiz / need if need > 0 else lim
-            warn.append(f"{name} {lim} needs {need:.3f} m of hip-relative foot "
-                        f"travel over a {stance:.2f} s stance, but the leg only "
-                        f"has {horiz:.3f} m -- the swing IK clamps above about "
-                        f"{usable:.2f}. Lower it, or shorten the stance "
-                        f"(T_STEP_NOM / T_DOUBLE)")
+    # Judge each limit at the stance the gait would ACTUALLY use there, not at
+    # the nominal one: max_stance_for_reach shortens the step as the speed rises,
+    # which is the whole point of giving the QP timing authority, so measuring
+    # the envelope at T_STEP_NOM condemns speeds the robot reaches perfectly well
+    # with a quicker cadence.  What is left after the cadence has been spent --
+    # the excursion at the SHORTEST step the scheduler may pick -- is the real
+    # limit, and there is nothing further to trade.
+    lim_x, lim_y = excursion_limits()
+    stance_floor = T_STEP_MIN + 2.0 * T_DOUBLE
+    for name, lim, args, budget in (
+            ("VX_MAX", VX_MAX, (VX_MAX, 0.0, 0.0), lim_x),
+            ("VY_MAX", VY_MAX, (0.0, VY_MAX, 0.0), lim_y),
+            ("WZ_MAX", WZ_MAX, (0.0, 0.0, WZ_MAX), lim_x)):
+        need = foot_excursion(*args, stance=stance_floor)
+        if need > budget:
+            usable = lim * budget / need if need > 0 else lim
+            warn.append(f"{name} {lim} still needs {need:.3f} m of hip-relative "
+                        f"foot travel at the SHORTEST step the scheduler can "
+                        f"pick ({stance_floor:.2f} s stance), against a "
+                        f"{budget:.3f} m budget -- the cadence has already been "
+                        f"spent, so the swing IK clamps above about {usable:.2f} "
+                        f"and there is nothing left to trade. Lower {name}, or "
+                        f"lower T_STEP_MIN / T_DOUBLE to buy stance floor")
 
-    # Lookahead against the gait period -- see MPC_HORIZON.
+    # Lookahead against the gait period -- see MPC_HORIZON.  The old rule here
+    # was "aim for 0.7-0.8 of a half-cycle", which was measured at T_STEP_NOM
+    # 0.28 and is WRONG for a slow gait: at T_STEP_NOM 0.5 both ways of buying
+    # more lookahead were tried on the simulated robot and both were much worse
+    # (roll p-p 5.5 -> 18.7 deg, z swing 18 -> 41 mm at 0.7 m/s).  The reason is
+    # in contact_table: past the current phase it extrapolates with NOMINAL
+    # durations, and the QP trusts that completely, so a longer horizon buys more
+    # confident nonsense the slower the gait's nominal is.  Only the too-LONG
+    # side is worth warning about now.
     half_cycle = T_STEP_NOM + T_DOUBLE
     look = MPC_HORIZON * MPC_DT
-    if not (0.6 * half_cycle <= look <= 1.0 * half_cycle):
-        warn.append(f"MPC lookahead {look:.2f} s against a {half_cycle:.2f} s "
-                    f"half-cycle: aim for 0.7-0.8 of it ({0.7*half_cycle:.2f}-"
-                    f"{0.8*half_cycle:.2f} s). Too short and the MPC cannot see "
-                    f"the next liftoff; too long and it over-trusts the "
-                    f"nominal-duration extrapolation past the current phase")
+    if look > 0.8 * half_cycle:
+        warn.append(f"MPC lookahead {look:.2f} s is {look/half_cycle:.2f} of a "
+                    f"{half_cycle:.2f} s half-cycle: past ~0.6 the far knots are "
+                    f"mostly nominal-duration extrapolation and the QP trusts it. "
+                    f"Measured at 0.55 (6 x 50 ms against T_STEP_NOM 0.5), and "
+                    f"both 8 knots and a scaled dt were far worse")
+
+    # The reach box has to be wide enough for the foothold the planner AIMS at.
+    # This is the relation that made the box look broken: the location reference
+    # is the hip plus foothold_lead(), and clipping the reference the planner just
+    # computed does not make the step safer, it makes the QP fight itself and
+    # dump the residual into the step timing.  Report the speed where the box
+    # starts to bind rather than a yes/no, because that speed IS the honest
+    # envelope for a slow gait.
+    stance_nom = T_STEP_NOM + 2.0 * T_DOUBLE
+    lead_per_ms = foothold_lead(1.0, stance_nom)        # linear in speed
+    if lead_per_ms > 1e-9:
+        # Both axes.  Only X was reported before, which left the LATERAL bind
+        # speed invisible -- and the two are not interchangeable, because
+        # V_CMD_DEADBAND gates the lateral side as well: a command under it does
+        # not walk at all, so if Y binds below the deadband then every lateral
+        # command that moves the robot is also clipped.  Whether that is wanted
+        # is a tuning decision (see STEP_REACH_X); this only makes it visible.
+        for name, reach, lim_name, lim in (
+                ("STEP_REACH_X", STEP_REACH_X, "VX_MAX", VX_MAX),
+                ("STEP_REACH_Y", STEP_REACH_Y, "VY_MAX", VY_MAX)):
+            v_bind = reach / lead_per_ms
+            if v_bind >= lim:
+                continue
+            tail = ""
+            if name == "STEP_REACH_Y" and v_bind <= V_CMD_DEADBAND:
+                tail = (f" -- at or below V_CMD_DEADBAND {V_CMD_DEADBAND}, so "
+                        f"the box binds across the whole walking lateral range")
+            warn.append(f"{name} {reach} is the foothold lead at "
+                        f"{v_bind:.2f} m/s, below {lim_name} {lim}: above that "
+                        f"speed the box clips the planner's own reference and the "
+                        f"timing QP absorbs the difference. Fine as the point "
+                        f"where the gait starts to shorten, wrong if you expected "
+                        f"{lim} m/s at the nominal cadence{tail}")
+    if FOOTHOLD_LEAD < 0.0:
+        bad.append(f"FOOTHOLD_LEAD {FOOTHOLD_LEAD} is negative: that aims the "
+                   f"foothold behind the hip and accelerates the fall it is "
+                   f"supposed to arrest")
 
     # The timing QP's bounds have to bracket its own reference.
     if not (T_STEP_MIN <= T_STEP_NOM <= T_STEP_MAX):

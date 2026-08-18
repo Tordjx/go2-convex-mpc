@@ -81,6 +81,20 @@ class GaitScheduler:
             return self.time_remaining() + C.T_STEP_NOM
         return C.T_STEP_NOM
 
+    def step_duration_ref(self):
+        """The swing duration the step being planned is expected to have.
+
+        Not T_STEP_NOM: the QP retimes, and anything that has to be *consistent*
+        with the step actually being taken (the DCM steady-state offset b_nom,
+        above all) needs this rather than the preference.  In a swing it is the
+        duration the QP settled on last tick, which makes the b_nom / tau loop a
+        fixed-point iteration at the planning rate; in DS or STAND the pair being
+        planned has not lifted yet, so the nominal is the honest guess.
+        """
+        if self.phase in (Phase.SWING_A, Phase.SWING_B):
+            return self.t_duration
+        return C.T_STEP_NOM
+
     def can_retime(self):
         """True while the QP is allowed to move this phase's duration at all.
 

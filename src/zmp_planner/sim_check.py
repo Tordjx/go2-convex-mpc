@@ -99,7 +99,8 @@ def run(duration=6.0, cmd_schedule=None, verbose=True, push=None):
                                        planning_legs,
                                        gait.t_phase if gait.swing_legs else 0.0,
                                        gait.time_to_touchdown(),
-                                       wz_meas=sim.w[2])
+                                       wz_meas=sim.w[2],
+                                       t_step=gait.step_duration_ref())
             targets = planner.split_virtual_foot(u, yaw, planning_legs,
                                                  height=terrain_z, wz=cmd.wz,
                                                  t_touchdown=gait.time_to_touchdown())
@@ -119,14 +120,18 @@ def run(duration=6.0, cmd_schedule=None, verbose=True, push=None):
             landed = np.zeros(4, dtype=bool)
             p_pred = sim.p.copy()
             v_world = K.rot_z(yaw)[:2, :2] @ np.array([cmd.vx, cmd.vy])
+            # Advance at the END: r_traj[k] is the moment arm at the START of
+            # interval k, so r_traj[0] must be about the CoM now.  See the long
+            # note in controller_node._predict_feet -- advancing first is what
+            # banked the body into the direction of travel.
             for k in range(mpc.N):
-                p_pred = p_pred + np.array([v_world[0], v_world[1], 0.0]) * mpc.dt
                 for leg in range(4):
                     if table[k, leg] and k > 0 and not table[k - 1, leg] \
                             and not landed[leg] and leg in targets:
                         cur[leg] = targets[leg]
                         landed[leg] = True
                     r_traj[k, leg] = cur[leg] - p_pred
+                p_pred = p_pred + np.array([v_world[0], v_world[1], 0.0]) * mpc.dt
 
             x0 = np.concatenate((sim.rpy, sim.p, sim.w, sim.v, [-C.GRAVITY]))
             x_ref, yaw_traj = build_reference(sim.p, cmd, yaw,
