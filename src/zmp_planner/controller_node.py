@@ -313,7 +313,7 @@ class Go2Locomotion(Node):
         margin_stand = self.planner.margin_ahead(p_com[:2], v_com[:2],
                                                  feet_w[:, :2],
                                                  np.ones(4, dtype=bool),
-                                                 C.T_STEP_NOM)
+                                                 C.DCM_LOOKAHEAD)
         want_stand = cmd.is_idle() and margin_stand > C.DCM_MARGIN_STAND
         should_step = (not cmd.is_idle()) or margin_stand < C.DCM_MARGIN_STEP
 

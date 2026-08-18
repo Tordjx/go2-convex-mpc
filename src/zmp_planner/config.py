@@ -148,13 +148,29 @@ COMMIT_FRACTION = 0.55    # after this much of the swing, tau is latched
 # Standing / walking hysteresis
 V_CMD_DEADBAND = 0.2     # m/s below which we consider the command "stop"
 W_CMD_DEADBAND = 0.20     # rad/s
-# Both thresholds are applied to the DCM PREDICTED one swing ahead, against the
-# ALL-STANCE polygon -- see DcmStepPlanner.margin_ahead.  Judging the DCM *now*
-# instead is what made a standing robot wait until it was falling before lifting
-# a foot: a step decision only pays off T_STEP_NOM later, and the DCM grows
-# 4.7x in between.  DCM_MARGIN_STAND > DCM_MARGIN_STEP is the hysteresis band
-# and validate() enforces the ordering.
-DCM_MARGIN_STEP = -0.3     # m: leave STAND once the predicted DCM is outside
+# Both thresholds are applied to the DCM PREDICTED DCM_LOOKAHEAD ahead, against
+# the ALL-STANCE polygon -- see DcmStepPlanner.margin_ahead.  Judging the DCM
+# *now* instead is what made a standing robot wait until it was falling before
+# lifting a foot.  DCM_MARGIN_STAND > DCM_MARGIN_STEP is the hysteresis band and
+# validate() enforces the ordering.
+#
+# How far ahead to predict.  This used to borrow T_STEP_NOM, which quietly made
+# the balance decision a hostage of the gait tuning: the DCM grows
+# e^(omega*lead), so at omega 6.26 and T_STEP_NOM 0.5 the decision rode a 22.9x
+# extrapolation and fired at 0.04 m/s of drift -- under the estimator's own
+# noise floor, so the robot stepped on noise and looked drunk.  Its own constant
+# now.  The honest value is the time until a foot could actually be DOWN, which
+# under a disturbance is nearer T_STEP_MIN than T_STEP_NOM because the QP
+# retimes.  Run `--dump-config` after changing BODY_HEIGHT: omega moves with it
+# and so does everything below.
+#
+#   lead   growth   sideways push that draws a step (at BODY_HEIGHT 0.25)
+#   0.15    2.6x            0.35 m/s
+#   0.25    4.8x            0.19 m/s      <- default
+#   0.35    9.0x            0.10 m/s
+#   0.50   22.9x            0.04 m/s      (what it was, far too twitchy)
+DCM_LOOKAHEAD = 0.25
+DCM_MARGIN_STEP = 0.0     # m: leave STAND once the predicted DCM is outside
 DCM_MARGIN_STAND = 0.05   # m: return to STAND only once it is this far inside
 STAND_DWELL = 0.25        # s, minimum time spent standing before stepping again
 
