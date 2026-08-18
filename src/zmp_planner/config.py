@@ -67,14 +67,14 @@ GRAVITY = 9.81
 #     Ig = pin.ccrba(model, data, q_nom, np.zeros(model.nv))[:3, :3]  # top-left block
 INERTIA = np.diag([0.0792, 0.2085, 0.2265])   # VERIFY
 
-MU = 0.5                  # friction coefficient (pyramid approximation)
+MU = 0.8                  # friction coefficient (pyramid approximation)
 FZ_MIN = 5.0              # keep a little preload so contact is not lost
 FZ_MAX = 180.0            # ~1.2 * m * g on a single foot
 
 # ----------------------------------------------------------------------------
 # Nominal posture
 # ----------------------------------------------------------------------------
-BODY_HEIGHT = 0.25        # nominal CoM height above the contact plane.  Also the
+BODY_HEIGHT = 0.30        # nominal CoM height above the contact plane.  Also the
                           # LIPM height the DCM planner takes omega from, so the
                           # teleop height stick is initialised here rather than at
                           # teleop.Z_POS_NOMINAL -- which is why it MUST lie inside
@@ -135,12 +135,12 @@ SWING_PAIRS = ((FL, RR), (FR, RL))
 # worst-case margin, and sim_check is optimistic about swing tracking, so buy
 # that on hardware rather than here.  Raising T_STEP_NOM instead degrades margin
 # monotonically and buys nothing.
-T_STEP_NOM = 0.5         # preferred swing duration, not a fixed one
+T_STEP_NOM = 0.3         # preferred swing duration, not a fixed one
 T_STEP_MIN = 0.12         # floor: below this the swing leg cannot track the arc,
                           # and a foothold the leg never reaches is worse than a
                           # late one.  Was 0.01, which the QP could have asked for.
 T_STEP_MAX = 0.60         # upper bound; hitting it is the "don't step" signal
-T_DOUBLE = 0.07           # all-contact overlap -- the slow-gait knob, see above.
+T_DOUBLE = 0.05           # all-contact overlap -- the slow-gait knob, see above.
                           # 0.28 + 0.16 -> 1.14 Hz.
 SWING_HEIGHT = 0.08       # apex clearance
 COMMIT_FRACTION = 0.55    # after this much of the swing, tau is latched
@@ -169,7 +169,7 @@ W_CMD_DEADBAND = 0.20     # rad/s
 #   0.25    4.8x            0.19 m/s      <- default
 #   0.35    9.0x            0.10 m/s
 #   0.50   22.9x            0.04 m/s      (what it was, far too twitchy)
-DCM_LOOKAHEAD = 0.25
+DCM_LOOKAHEAD = 0.15
 DCM_MARGIN_STEP = 0.0     # m: leave STAND once the predicted DCM is outside
 DCM_MARGIN_STAND = 0.05   # m: return to STAND only once it is this far inside
 STAND_DWELL = 0.25        # s, minimum time spent standing before stepping again
@@ -261,8 +261,8 @@ W_DCM_OFFSET = 12.0
 # 0.2 was 78 % and put the leg near-singular at full stretch.
 # Y must stay well under the 0.142 m nominal half-track, or a swing foot can be
 # placed on the far side of the centreline and collide with its neighbour.
-STEP_REACH_X = 0.06
-STEP_REACH_Y = 0.03
+STEP_REACH_X = 0.1
+STEP_REACH_Y = 0.06
 
 # Safety
 MAX_TILT = 1.0            # rad, |roll| or |pitch| beyond this -> damping mode
@@ -326,7 +326,7 @@ JOINT_KD = 0.0            # motor-level damping added to every computed torque
 # VX_MAX here and the clip afterwards is a no-op rather than a second,
 # disagreeing limit.
 VX_MAX = 1.5
-VY_MAX = 1.5
+VY_MAX = 1.0
 WZ_MAX = 3.0
 # Height command range for the height stick / heave axis.  The nominal sits at
 # BODY_HEIGHT so the LIPM omega and the operator's neutral agree.
